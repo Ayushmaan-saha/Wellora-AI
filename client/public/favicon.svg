@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" fill="none">
+  <defs>
+    <linearGradient id="welloraGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F9D8A"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F9D8A" flood-opacity="0.3"/>
+    </filter>
+  </defs>
+  <!-- Rounded Base -->
+  <rect width="100" height="100" rx="28" fill="url(#welloraGrad)"/>
+  
+  <!-- Leaf element background -->
+  <path d="M50 18 C30 18 20 38 20 60 C20 75 35 82 50 82 C65 82 80 75 80 60 C80 38 70 18 50 18 Z" fill="white" fill-opacity="0.15"/>
+  
+  <!-- Heart Pulse ECG Line (White) -->
+  <path d="M18 55 L34 55 L40 42 L48 68 L56 32 L64 62 L70 55 L82 55" stroke="white" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)"/>
+  
+  <!-- Glowing Leaf Tip -->
+  <path d="M50 16 C55 24 55 34 50 38 C45 34 45 24 50 16 Z" fill="#6EE7B7"/>
+  <circle cx="50" cy="22" r="2.5" fill="#FFFFFF"/>
+</svg>

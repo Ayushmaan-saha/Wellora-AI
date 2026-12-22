@@ -1,0 +1,18 @@
+{
+  "short_name": "Wellora AI",
+  "name": "Wellora AI — Personal Health & Well-Being Assistant",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "type": "image/svg+xml",
+      "sizes": "192x192 512x512"
+    }
+  ],
+  "start_url": "/",
+  "background_color": "#0F9D8A",
+  "theme_color": "#0F9D8A",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "description": "TRACK · REMIND · CARE · TOGETHER. AI-Powered Personal Health & Well-Being Assistant.",
+  "categories": ["medical", "health", "lifestyle"]
+}

@@ -1,0 +1,37 @@
+{
+  "name": "wellora-ai",
+  "version": "1.0.0",
+  "description": "Wellora AI — AI-Powered Personal Health & Well-Being Assistant",
+  "main": "server/src/server.js",
+  "scripts": {
+    "dev": "concurrently -n \"API,WEB\" -c \"cyan.bold,emerald.bold\" \"npm run server\" \"npm run client\"",
+    "server": "node server/src/server.js",
+    "client": "npm run dev --prefix client",
+    "seed": "node server/src/seed.js",
+    "postinstall": "npm install --prefix client",
+    "build": "npm run build --prefix client && node -e \"const fs=require('fs'); if(fs.existsSync('client/dist')){fs.cpSync('client/dist','dist',{recursive:true});}\"",
+    "vercel-build": "npm run build && node server/src/seed.js",
+    "start": "node server/src/server.js",
+    "test": "node test_api.js"
+  },
+  "keywords": ["health", "ai", "wellness", "react", "express", "sqlite"],
+  "author": "Wellora AI Team",
+  "license": "ISC",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "better-sqlite3": "^13.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.5",
+    "express": "^5.2.1",
+    "jsonwebtoken": "^9.0.3",
+    "multer": "^2.4.0",
+    "node-cron": "^4.6.0"
+  },
+  "devDependencies": {
+    "concurrently": "^10.0.5"
+  }
+}
