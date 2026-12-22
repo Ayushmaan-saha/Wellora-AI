@@ -1,6 +1,13 @@
 const jwt = require('jsonwebtoken');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'wellora_ai_super_secret_jwt_key_2026';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('FATAL: JWT_SECRET environment variable is not set.');
+  }
+  console.warn('⚠️ JWT_SECRET not set — using a temporary dev-only secret. Set JWT_SECRET in .env.');
+}
+const EFFECTIVE_SECRET = JWT_SECRET || 'dev_only_local_secret_change_me';
 
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -11,7 +18,7 @@ function authenticateToken(req, res, next) {
   }
 
   try {
-    const verified = jwt.verify(token, JWT_SECRET);
+    const verified = jwt.verify(token, EFFECTIVE_SECRET);
     req.user = verified;
     next();
   } catch (err) {
@@ -35,5 +42,5 @@ function requireRole(roles) {
 module.exports = {
   authenticateToken,
   requireRole,
-  JWT_SECRET
+  JWT_SECRET: EFFECTIVE_SECRET
 };
