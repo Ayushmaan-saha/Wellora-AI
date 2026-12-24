@@ -7,20 +7,32 @@ const { authenticateToken, requireRole } = require('../middleware/auth');
 router.use(authenticateToken, requireRole(['admin']));
 
 // Get Admin Overview KPIs and Growth stats
-router.get('/stats', (req, res) => {
+router.get('/stats', async (req, res) => {
   try {
-    const totalUsers = db.prepare('SELECT COUNT(*) as count FROM users').get().count;
-    const activeSubscribers = db.prepare("SELECT COUNT(*) as count FROM users WHERE plan != 'free'").get().count;
-    const totalAppointments = db.prepare('SELECT COUNT(*) as count FROM appointments').get().count;
-    const totalOrders = db.prepare('SELECT COUNT(*) as count FROM orders').get().count;
-    const totalLabBookings = db.prepare('SELECT COUNT(*) as count FROM lab_bookings').get().count;
-    const totalDoctors = db.prepare('SELECT COUNT(*) as count FROM doctors').get().count;
-    const openTickets = db.prepare("SELECT COUNT(*) as count FROM tickets WHERE status = 'open'").get().count;
+    const [
+      { count: totalUsers, error: e1 },
+      { count: activeSubscribers, error: e2 },
+      { count: totalAppointments, error: e3 },
+      { count: totalOrders, error: e4 },
+      { count: totalLabBookings, error: e5 },
+      { count: totalDoctors, error: e6 },
+      { count: openTickets, error: e7 },
+      { data: financials, error: e8 }
+    ] = await Promise.all([
+      db.supabase.from('users').select('id', { count: 'exact', head: true }),
+      db.supabase.from('users').select('id', { count: 'exact', head: true }).neq('plan', 'free'),
+      db.supabase.from('appointments').select('id', { count: 'exact', head: true }),
+      db.supabase.from('orders').select('id', { count: 'exact', head: true }),
+      db.supabase.from('lab_bookings').select('id', { count: 'exact', head: true }),
+      db.supabase.from('doctors').select('id', { count: 'exact', head: true }),
+      db.supabase.from('tickets').select('id', { count: 'exact', head: true }).eq('status', 'open'),
+      db.supabase.from('admin_financials').select('*').order('id', { ascending: true })
+    ]);
 
-    // Monthly Financial Trends (Revenue vs Cost)
-    const financials = db.prepare('SELECT * FROM admin_financials ORDER BY id ASC').all();
+    const firstErr = e1 || e2 || e3 || e4 || e5 || e6 || e7 || e8;
+    if (firstErr) throw firstErr;
 
-    const formattedFinancials = financials.map(f => {
+    const formattedFinancials = (financials || []).map(f => {
       const totalRevenue = f.subscription_revenue + f.lab_commissions + f.pharmacy_commissions + f.corporate_revenue;
       const totalCost = f.cloud_cost + f.marketing_cost + f.salary_cost + f.compliance_cost + f.support_cost;
       return {
@@ -34,13 +46,13 @@ router.get('/stats', (req, res) => {
     res.json({
       success: true,
       stats: {
-        totalUsers: 1420 + totalUsers,
-        activeSubscribers: 680 + activeSubscribers,
-        totalAppointments: 340 + totalAppointments,
-        totalOrders: 890 + totalOrders,
-        totalLabBookings: 215 + totalLabBookings,
-        totalDoctors,
-        openTickets,
+        totalUsers: 1420 + (totalUsers || 0),
+        activeSubscribers: 680 + (activeSubscribers || 0),
+        totalAppointments: 340 + (totalAppointments || 0),
+        totalOrders: 890 + (totalOrders || 0),
+        totalLabBookings: 215 + (totalLabBookings || 0),
+        totalDoctors: totalDoctors || 0,
+        openTickets: openTickets || 0,
         grossMonthlyRevenue: '₹14,25,000',
         profitMargin: '58.4%'
       },
@@ -53,10 +65,15 @@ router.get('/stats', (req, res) => {
 });
 
 // Manage Users
-router.get('/users', (req, res) => {
+router.get('/users', async (req, res) => {
   try {
-    const users = db.prepare('SELECT id, name, email, role, current_mode, points, streak_days, health_score, plan, created_at FROM users ORDER BY id DESC LIMIT 50').all();
-    res.json({ success: true, users });
+    const { data: users, error } = await db.supabase
+      .from('users')
+      .select('id, name, email, role, current_mode, points, streak_days, health_score, plan, created_at')
+      .order('id', { ascending: false })
+      .limit(50);
+    if (error) throw error;
+    res.json({ success: true, users: users || [] });
   } catch (error) {
     console.error('Admin users error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -64,10 +81,14 @@ router.get('/users', (req, res) => {
 });
 
 // Manage Support Tickets (Update status)
-router.patch('/tickets/:id/status', (req, res) => {
+router.patch('/tickets/:id/status', async (req, res) => {
   try {
     const { status } = req.body;
-    db.prepare('UPDATE tickets SET status = ? WHERE id = ?').run(status, req.params.id);
+    const { error } = await db.supabase
+      .from('tickets')
+      .update({ status })
+      .eq('id', req.params.id);
+    if (error) throw error;
     res.json({ success: true, message: `Ticket #${req.params.id} updated to ${status}.` });
   } catch (error) {
     console.error('Admin ticket error:', error);
@@ -76,9 +97,13 @@ router.patch('/tickets/:id/status', (req, res) => {
 });
 
 // Delete inappropriate community post
-router.delete('/posts/:id', (req, res) => {
+router.delete('/posts/:id', async (req, res) => {
   try {
-    db.prepare('DELETE FROM community_posts WHERE id = ?').run(req.params.id);
+    const { error } = await db.supabase
+      .from('community_posts')
+      .delete()
+      .eq('id', req.params.id);
+    if (error) throw error;
     res.json({ success: true, message: 'Post removed by administrator.' });
   } catch (error) {
     console.error('Admin delete post error:', error);
@@ -87,17 +112,26 @@ router.delete('/posts/:id', (req, res) => {
 });
 
 // Add new doctor
-router.post('/doctors', (req, res) => {
+router.post('/doctors', async (req, res) => {
   try {
     const { name, specialty, qualification, experience_years, hospital_name, location, consultation_fee, image_url, bio } = req.body;
-    const result = db.prepare(`
-      INSERT INTO doctors (name, specialty, qualification, experience_years, hospital_name, location, consultation_fee, image_url, bio)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      name, specialty, qualification, experience_years || 5, hospital_name, location, consultation_fee || 500,
-      image_url || 'https://images.unsplash.com/photo-1622253692010-333f2da6031d?w=400', bio || ''
-    );
-    res.status(201).json({ success: true, message: 'Doctor added to verified directory.', doctorId: result.lastInsertRowid });
+    const { data: inserted, error } = await db.supabase
+      .from('doctors')
+      .insert({
+        name,
+        specialty,
+        qualification,
+        experience_years: experience_years || 5,
+        hospital_name,
+        location,
+        consultation_fee: consultation_fee || 500,
+        image_url: image_url || 'https://images.unsplash.com/photo-1622253692010-333f2da6031d?w=400',
+        bio: bio || ''
+      })
+      .select('id')
+      .single();
+    if (error) throw error;
+    res.status(201).json({ success: true, message: 'Doctor added to verified directory.', doctorId: inserted.id });
   } catch (error) {
     console.error('Admin add doctor error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });

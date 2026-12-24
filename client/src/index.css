@@ -1,10 +1,62 @@
 @import "tailwindcss";
 @config "../tailwind.config.js";
 
+:root {
+  --color-canvas: #F6F7FB;
+  --color-surface: #FFFFFF;
+  --color-rail: #1C1B29;
+  --color-ink: #1C1B29;
+  --color-muted: #64748B;
+
+  --color-pastel-blush: #FFDCE1;
+  --color-pastel-peach: #FFF2DE;
+  --color-pastel-lavender: #EFE6FF;
+  --color-pastel-mint: #E6F4F7;
+  --color-pastel-neutral: #ECEFF4;
+}
+
 @layer base {
   html {
-    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    font-family: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
     scroll-behavior: smooth;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    overflow-x: clip;
+  }
+
+  body {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-weight: 400;
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    color: var(--color-ink);
+    letter-spacing: -0.025em;
+  }
+
+  h1 {
+    font-weight: 700;
+  }
+
+  h2, h3 {
+    font-weight: 600;
+  }
+
+  h4, h5, h6 {
+    font-weight: 500;
+  }
+
+  .dark body,
+  .dark html {
+    background-color: #0f1018;
+    color: #F6F7FB;
+  }
+
+  .dark h1, .dark h2, .dark h3, .dark h4, .dark h5, .dark h6 {
+    color: #FFFFFF;
   }
 
   /* Custom Clean Scrollbar */
@@ -16,36 +68,149 @@
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: #cbd5e1;
+    background: #d5dae3;
     border-radius: 9999px;
   }
   .dark ::-webkit-scrollbar-thumb {
-    background: #334155;
+    background: #353447;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #94a3b8;
+    background: #9aa3b2;
   }
   .dark ::-webkit-scrollbar-thumb:hover {
-    background: #475569;
+    background: #4b4963;
   }
 }
 
 @layer utilities {
   .glass-card {
-    background: rgba(255, 255, 255, 0.85);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(226, 232, 240, 0.8);
+    background: var(--color-surface);
+    border: none;
+    box-shadow: 0 2px 12px rgba(28, 27, 41, 0.04);
+    border-radius: 1.5rem;
   }
   .dark .glass-card {
-    background: rgba(15, 23, 42, 0.8);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(51, 65, 85, 0.6);
+    background: #1C1B29;
+    border: none;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
+    border-radius: 1.5rem;
+  }
+
+  /* Soft global card normalization: crisp white surface, rounded corners, zero harsh borders/shadows */
+  .wellora-canvas .bg-white:not(header):not(nav):not(aside) {
+    border-color: transparent;
+    box-shadow: 0 2px 12px rgba(28, 27, 41, 0.04);
+  }
+
+  .wellora-canvas [class*="shadow-xl"],
+  .wellora-canvas [class*="shadow-2xl"] {
+    box-shadow: 0 6px 24px rgba(28, 27, 41, 0.06);
+  }
+
+  .wellora-canvas [class*="border-slate-200"],
+  .wellora-canvas [class*="border-slate-300"],
+  .wellora-canvas [class*="border-gray-200"] {
+    border-color: #ECEFF4;
+  }
+
+  .pastel-blush { background-color: var(--color-pastel-blush); color: var(--color-ink); }
+  .pastel-peach { background-color: var(--color-pastel-peach); color: var(--color-ink); }
+  .pastel-lavender { background-color: var(--color-pastel-lavender); color: var(--color-ink); }
+  .pastel-mint { background-color: var(--color-pastel-mint); color: var(--color-ink); }
+  .pastel-neutral { background-color: var(--color-pastel-neutral); color: var(--color-ink); }
+
+  /* Prevent long text from overflowing card borders on any page */
+  .wellora-canvas .rounded-2xl,
+  .wellora-canvas .rounded-3xl {
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
+
+  .wellora-canvas .text-slogan {
+    font-family: 'Caveat', cursive;
   }
 
   .text-slogan {
     font-family: 'Caveat', cursive;
+  }
+
+  /* Smooth native CSS scroll-snap for horizontal card/tab rows */
+  .scroll-snap-row,
+  .wellora-canvas .flex.overflow-x-auto {
+    scroll-snap-type: x mandatory;
+    -webkit-overflow-scrolling: touch;
+    scroll-behavior: smooth;
+  }
+  .scroll-snap-row > *,
+  .wellora-canvas .flex.overflow-x-auto > * {
+    scroll-snap-align: start;
+  }
+
+  /* Soft fade + slight horizontal slide for tabs & pages */
+  .page-enter {
+    animation: welloraSlideIn 250ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  /* Gentle hover lift + crisp active press on clickable cards, tiles, and buttons */
+  .wellora-canvas main button:not(:disabled),
+  .wellora-canvas main a[class*="rounded-2xl"],
+  .wellora-canvas main a[class*="rounded-3xl"],
+  .wellora-canvas main [role="button"],
+  .wellora-canvas .glass-card {
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .wellora-canvas main button:not(:disabled):hover,
+  .wellora-canvas main a[class*="rounded-2xl"]:hover,
+  .wellora-canvas main a[class*="rounded-3xl"]:hover,
+  .wellora-canvas main [role="button"]:hover,
+  .wellora-canvas .glass-card:hover {
+    transform: translateY(-2px);
+    box-shadow: 0 6px 20px rgba(28, 27, 41, 0.06);
+  }
+
+  .wellora-canvas main button:not(:disabled):active,
+  .wellora-canvas main a[class*="rounded-2xl"]:active,
+  .wellora-canvas main a[class*="rounded-3xl"]:active,
+  .wellora-canvas main [role="button"]:active {
+    transform: scale(0.98);
+  }
+}
+
+@keyframes welloraSlideIn {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+/* Respect user motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .page-enter,
+  .animate-heartbeat {
+    animation: none !important;
+  }
+  .wellora-canvas main button,
+  .wellora-canvas main a,
+  .wellora-canvas main [role="button"],
+  .wellora-canvas .glass-card {
+    transition: none !important;
+  }
+  .wellora-canvas main button:hover,
+  .wellora-canvas main a:hover,
+  .wellora-canvas main [role="button"]:hover,
+  .wellora-canvas .glass-card:hover,
+  .wellora-canvas main button:active,
+  .wellora-canvas main a:active,
+  .wellora-canvas main [role="button"]:active {
+    transform: none !important;
   }
 }
 

@@ -14,7 +14,14 @@
     "start": "node server/src/server.js",
     "test": "node test_api.js"
   },
-  "keywords": ["health", "ai", "wellness", "react", "express", "sqlite"],
+  "keywords": [
+    "health",
+    "ai",
+    "wellness",
+    "react",
+    "express",
+    "sqlite"
+  ],
   "author": "Wellora AI Team",
   "license": "ISC",
   "type": "commonjs",
@@ -22,6 +29,7 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
     "bcryptjs": "^3.0.3",
     "better-sqlite3": "^13.0.3",
     "cors": "^2.8.6",
@@ -29,7 +37,8 @@
     "express": "^5.2.1",
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.4.0",
-    "node-cron": "^4.6.0"
+    "node-cron": "^4.6.0",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "concurrently": "^10.0.5"

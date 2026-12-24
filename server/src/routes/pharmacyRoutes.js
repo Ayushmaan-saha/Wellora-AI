@@ -4,10 +4,14 @@ const db = require('../config/db');
 const { authenticateToken } = require('../middleware/auth');
 
 // Get all partner pharmacies
-router.get('/partners', (req, res) => {
+router.get('/partners', async (req, res) => {
   try {
-    const pharmacies = db.prepare('SELECT * FROM pharmacies ORDER BY rating DESC').all();
-    res.json({ success: true, pharmacies });
+    const { data: pharmacies, error } = await db.supabase
+      .from('pharmacies')
+      .select('*')
+      .order('rating', { ascending: false });
+    if (error) throw error;
+    res.json({ success: true, pharmacies: pharmacies || [] });
   } catch (error) {
     console.error('Get pharmacies error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -15,28 +19,41 @@ router.get('/partners', (req, res) => {
 });
 
 // Search medicine catalog
-router.get('/medicines', (req, res) => {
+router.get('/medicines', async (req, res) => {
   try {
     const { search, category, pharmacy_id } = req.query;
-    let query = 'SELECT m.*, p.name as pharmacy_name, p.delivery_time_est, p.discount_percentage FROM medicine_catalog m LEFT JOIN pharmacies p ON m.pharmacy_id = p.id WHERE 1=1';
-    const params = [];
+    let query = db.supabase
+      .from('medicine_catalog')
+      .select('*, pharmacies(name, delivery_time_est, discount_percentage)');
 
     if (pharmacy_id) {
-      query += ' AND m.pharmacy_id = ?';
-      params.push(pharmacy_id);
+      query = query.eq('pharmacy_id', pharmacy_id);
     }
 
     if (category && category !== 'All') {
-      query += ' AND m.category = ?';
-      params.push(category);
+      query = query.eq('category', category);
     }
 
     if (search) {
-      query += ' AND (m.name LIKE ? OR m.generic_name LIKE ? OR m.description LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      const safe = String(search).replace(/[%_,]/g, '');
+      if (safe) {
+        query = query.or(`name.ilike.%${safe}%,generic_name.ilike.%${safe}%,description.ilike.%${safe}%`);
+      }
     }
 
-    const medicines = db.prepare(query).all(...params);
+    const { data: rows, error } = await query;
+    if (error) throw error;
+
+    const medicines = (rows || []).map(m => {
+      const { pharmacies: p, ...rest } = m;
+      return {
+        ...rest,
+        pharmacy_name: p?.name || null,
+        delivery_time_est: p?.delivery_time_est || null,
+        discount_percentage: p?.discount_percentage ?? null
+      };
+    });
+
     res.json({ success: true, medicines });
   } catch (error) {
     console.error('Search medicines error:', error);
@@ -45,7 +62,7 @@ router.get('/medicines', (req, res) => {
 });
 
 // Place medicine order
-router.post('/orders', authenticateToken, (req, res) => {
+router.post('/orders', authenticateToken, async (req, res) => {
   try {
     const { pharmacy_id, items, delivery_address, payment_method = 'UPI' } = req.body;
 
@@ -62,36 +79,55 @@ router.post('/orders', authenticateToken, (req, res) => {
     const deliveryFee = subtotal > 500 ? 0 : 40;
     const finalAmount = subtotal - discountAmount + deliveryFee;
 
-    const result = db.prepare(`
-      INSERT INTO orders (
-        user_id, pharmacy_id, items, total_amount, discount_amount,
-        delivery_fee, final_amount, status, delivery_address, payment_method, estimated_delivery
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, 'Within 45 minutes')
-    `).run(
-      req.user.id,
-      pharmacy_id || 1,
-      JSON.stringify(items),
-      subtotal,
-      discountAmount,
-      deliveryFee,
-      finalAmount,
-      delivery_address,
-      payment_method
-    );
+    const { data: inserted, error: insertErr } = await db.supabase
+      .from('orders')
+      .insert({
+        user_id: req.user.id,
+        pharmacy_id: pharmacy_id || 1,
+        items: JSON.stringify(items),
+        total_amount: subtotal,
+        discount_amount: discountAmount,
+        delivery_fee: deliveryFee,
+        final_amount: finalAmount,
+        status: 'confirmed',
+        delivery_address,
+        payment_method,
+        estimated_delivery: 'Within 45 minutes'
+      })
+      .select('id')
+      .single();
+    if (insertErr) throw insertErr;
 
     // Create notification
-    db.prepare(`
-      INSERT INTO notifications (user_id, title, message, type, link_url)
-      VALUES (?, 'Medicine Order Placed', ?, 'general', '/app/medicines')
-    `).run(req.user.id, `Your order for ${items.length} items (₹${finalAmount}) has been confirmed. Delivery expected within 45 mins.`);
+    const { error: notifErr } = await db.supabase
+      .from('notifications')
+      .insert({
+        user_id: req.user.id,
+        title: 'Medicine Order Placed',
+        message: `Your order for ${items.length} items (₹${finalAmount}) has been confirmed. Delivery expected within 45 mins.`,
+        type: 'general',
+        link_url: '/app/medicines'
+      });
+    if (notifErr) console.warn('Order notification warning:', notifErr.message);
 
     // Reward points
-    db.prepare('UPDATE users SET points = points + 30 WHERE id = ?').run(req.user.id);
+    const { data: userRow, error: userErr } = await db.supabase
+      .from('users')
+      .select('points')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (userErr) throw userErr;
+
+    const { error: ptsErr } = await db.supabase
+      .from('users')
+      .update({ points: (userRow?.points || 0) + 30 })
+      .eq('id', req.user.id);
+    if (ptsErr) throw ptsErr;
 
     res.status(201).json({
       success: true,
       message: 'Order placed successfully! +30 points earned.',
-      orderId: result.lastInsertRowid,
+      orderId: inserted.id,
       finalAmount
     });
   } catch (error) {
@@ -101,18 +137,30 @@ router.post('/orders', authenticateToken, (req, res) => {
 });
 
 // Get user orders
-router.get('/orders', authenticateToken, (req, res) => {
+router.get('/orders', authenticateToken, async (req, res) => {
   try {
-    const orders = db.prepare(`
-      SELECT o.*, p.name as pharmacy_name, p.logo_url as pharmacy_logo
-      FROM orders o
-      LEFT JOIN pharmacies p ON o.pharmacy_id = p.id
-      WHERE o.user_id = ?
-      ORDER BY o.created_at DESC
-    `).all(req.user.id);
+    const { data: orders, error } = await db.supabase
+      .from('orders')
+      .select('*')
+      .eq('user_id', req.user.id)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
 
-    const parsedOrders = orders.map(o => ({
+    const pharmacyIds = [...new Set((orders || []).map(o => o.pharmacy_id).filter(Boolean))];
+    let pharmacyMap = {};
+    if (pharmacyIds.length > 0) {
+      const { data: pharmacies, error: pErr } = await db.supabase
+        .from('pharmacies')
+        .select('id, name, logo_url')
+        .in('id', pharmacyIds);
+      if (pErr) throw pErr;
+      for (const p of pharmacies || []) pharmacyMap[p.id] = p;
+    }
+
+    const parsedOrders = (orders || []).map(o => ({
       ...o,
+      pharmacy_name: pharmacyMap[o.pharmacy_id]?.name || null,
+      pharmacy_logo: pharmacyMap[o.pharmacy_id]?.logo_url || null,
       items: JSON.parse(o.items || '[]')
     }));
 

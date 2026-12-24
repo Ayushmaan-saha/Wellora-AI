@@ -79,12 +79,32 @@ const registerApiRoutes = (prefix = '/api') => {
 registerApiRoutes('/api');
 
 // Health Check API
-const healthHandler = (req, res) => {
+const healthHandler = async (req, res) => {
+  let dbStatus = db.isSupabase ? 'supabase-https' : db.isPostgres ? 'postgres' : 'sqlite';
+  if (db.isSupabase) {
+    try {
+      const { error } = await db.supabase.from('users').select('id', { count: 'exact', head: true });
+      if (error) {
+        dbStatus = (error.code === 'PGRST205' || error.code === '42P01')
+          ? 'supabase-https (schema missing)'
+          : `supabase_error: ${error.message}`;
+      }
+    } catch (err) {
+      dbStatus = `supabase_error: ${err.message}`;
+    }
+  } else if (db.isPostgres) {
+    try {
+      await db.query('SELECT 1');
+    } catch (err) {
+      dbStatus = `postgres_error: ${err.message}`;
+    }
+  }
   res.json({
     status: 'online',
     appName: 'Wellora AI',
     version: '1.0.0',
     tagline: 'Your Health, Our Priority',
+    database: dbStatus,
     timestamp: new Date().toISOString(),
     environment: process.env.VERCEL ? 'vercel-serverless' : 'standalone-node'
   });
@@ -111,15 +131,35 @@ if (!process.env.VERCEL) {
   });
 
   // Scheduled Background Cron (Medicine reminders & refill checks every hour)
-  cron.schedule('0 * * * *', () => {
+  cron.schedule('0 * * * *', async () => {
     try {
-      const lowStockMeds = db.prepare('SELECT user_id, name, stock_remaining FROM medicines WHERE is_active = 1 AND stock_remaining <= low_stock_threshold').all();
-      lowStockMeds.forEach(m => {
-        db.prepare(`
-          INSERT INTO notifications (user_id, title, message, type, link_url)
-          VALUES (?, 'Automatic Refill Reminder', ?, 'medicine_reminder', '/app/medicines')
-        `).run(m.user_id, `Your stock of ${m.name} is running low (${m.stock_remaining} left). Order refill now.`);
-      });
+      if (db.isSupabase) {
+        const { data: meds, error } = await db.supabase
+          .from('medicines')
+          .select('user_id, name, stock_remaining, low_stock_threshold')
+          .eq('is_active', 1);
+        if (error) throw error;
+        const lowStockMeds = (meds || []).filter(m => m.stock_remaining <= m.low_stock_threshold);
+        if (lowStockMeds.length > 0) {
+          const rows = lowStockMeds.map(m => ({
+            user_id: m.user_id,
+            title: 'Automatic Refill Reminder',
+            message: `Your stock of ${m.name} is running low (${m.stock_remaining} left). Order refill now.`,
+            type: 'medicine_reminder',
+            link_url: '/app/medicines'
+          }));
+          const { error: insertErr } = await db.supabase.from('notifications').insert(rows);
+          if (insertErr) throw insertErr;
+        }
+      } else {
+        const lowStockMeds = await db.prepare('SELECT user_id, name, stock_remaining FROM medicines WHERE is_active = 1 AND stock_remaining <= low_stock_threshold').all();
+        for (const m of lowStockMeds) {
+          await db.prepare(`
+            INSERT INTO notifications (user_id, title, message, type, link_url)
+            VALUES (?, 'Automatic Refill Reminder', ?, 'medicine_reminder', '/app/medicines')
+          `).run(m.user_id, `Your stock of ${m.name} is running low (${m.stock_remaining} left). Order refill now.`);
+        }
+      }
     } catch (e) {
       console.error('Background cron error:', e.message);
     }
@@ -134,13 +174,20 @@ app.use((err, req, res, next) => {
 
 // Only start listening when running locally (not on Vercel serverless)
 if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
-    console.log(`===============================================`);
-    console.log(`🚀 Wellora AI Server running on http://localhost:${PORT}`);
-    console.log(`🌿 Tagline: "Your Health, Our Priority"`);
-    console.log(`⚡ Sub-tagline: "TRACK · REMIND · CARE · TOGETHER"`);
-    console.log(`===============================================`);
-  });
+  (async () => {
+    try {
+      await db.ready;
+    } catch (err) {
+      console.error('Database startup warning:', err.message);
+    }
+    app.listen(PORT, () => {
+      console.log(`===============================================`);
+      console.log(`🚀 Wellora AI Server running on http://localhost:${PORT}`);
+      console.log(`🌿 Tagline: "Your Health, Our Priority"`);
+      console.log(`⚡ Sub-tagline: "TRACK · REMIND · CARE · TOGETHER"`);
+      console.log(`===============================================`);
+    });
+  })();
 }
 
 // Export for Vercel serverless functions

@@ -4,41 +4,52 @@ const db = require('../config/db');
 const { authenticateToken } = require('../middleware/auth');
 
 // Get Vitals History (Filtered by type and family_member_id)
-router.get('/', authenticateToken, (req, res) => {
+router.get('/', authenticateToken, async (req, res) => {
   try {
     const { type, family_member_id, limit = 50 } = req.query;
-    let query = 'SELECT * FROM vitals WHERE user_id = ?';
-    const params = [req.user.id];
 
-    if (family_member_id) {
-      query += ' AND family_member_id = ?';
-      params.push(family_member_id);
-    } else {
-      query += ' AND family_member_id IS NULL';
-    }
+    let vitalsQuery = db.supabase
+      .from('vitals')
+      .select('*')
+      .eq('user_id', req.user.id);
+
+    vitalsQuery = family_member_id
+      ? vitalsQuery.eq('family_member_id', family_member_id)
+      : vitalsQuery.is('family_member_id', null);
 
     if (type) {
-      query += ' AND type = ?';
-      params.push(type);
+      vitalsQuery = vitalsQuery.eq('type', type);
     }
 
-    query += ' ORDER BY logged_at ASC LIMIT ?';
-    params.push(parseInt(limit));
+    vitalsQuery = vitalsQuery.order('logged_at', { ascending: true }).limit(parseInt(limit, 10) || 50);
 
-    const vitals = db.prepare(query).all(...params);
+    let summaryQuery = db.supabase
+      .from('vitals')
+      .select('type, value, value_secondary, unit, logged_at')
+      .eq('user_id', req.user.id)
+      .order('logged_at', { ascending: false });
 
-    // Also get latest summary for dashboard widgets
-    const latestQuery = `
-      SELECT type, value, value_secondary, unit, logged_at
-      FROM vitals
-      WHERE user_id = ? AND family_member_id ${family_member_id ? '= ?' : 'IS NULL'}
-      GROUP BY type
-      HAVING MAX(logged_at)
-    `;
-    const summaryParams = family_member_id ? [req.user.id, family_member_id] : [req.user.id];
-    const latestSummary = db.prepare(latestQuery).all(...summaryParams);
+    summaryQuery = family_member_id
+      ? summaryQuery.eq('family_member_id', family_member_id)
+      : summaryQuery.is('family_member_id', null);
 
-    res.json({ success: true, vitals, summary: latestSummary });
+    const [{ data: vitals, error: vErr }, { data: summaryRows, error: sErr }] = await Promise.all([
+      vitalsQuery,
+      summaryQuery
+    ]);
+    if (vErr) throw vErr;
+    if (sErr) throw sErr;
+
+    const seen = new Set();
+    const latestSummary = [];
+    for (const row of summaryRows || []) {
+      if (!seen.has(row.type)) {
+        seen.add(row.type);
+        latestSummary.push(row);
+      }
+    }
+
+    res.json({ success: true, vitals: vitals || [], summary: latestSummary });
   } catch (error) {
     console.error('Get vitals error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -46,7 +57,7 @@ router.get('/', authenticateToken, (req, res) => {
 });
 
 // Log a new Vital
-router.post('/', authenticateToken, (req, res) => {
+router.post('/', authenticateToken, async (req, res) => {
   try {
     const { type, value, value_secondary, unit, notes, family_member_id } = req.body;
 
@@ -54,40 +65,58 @@ router.post('/', authenticateToken, (req, res) => {
       return res.status(400).json({ success: false, message: 'Type and value are required.' });
     }
 
-    const result = db.prepare(`
-      INSERT INTO vitals (user_id, family_member_id, type, value, value_secondary, unit, notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      req.user.id,
-      family_member_id || null,
-      type,
-      parseFloat(value),
-      value_secondary ? parseFloat(value_secondary) : null,
-      unit || '',
-      notes || ''
-    );
+    const { data: inserted, error: insertErr } = await db.supabase
+      .from('vitals')
+      .insert({
+        user_id: req.user.id,
+        family_member_id: family_member_id || null,
+        type,
+        value: parseFloat(value),
+        value_secondary: value_secondary ? parseFloat(value_secondary) : null,
+        unit: unit || '',
+        notes: notes || ''
+      })
+      .select('id')
+      .single();
+    if (insertErr) throw insertErr;
 
     // Reward gamification points for logging
-    db.prepare('UPDATE users SET points = points + 15 WHERE id = ?').run(req.user.id);
+    const { data: userRow, error: userErr } = await db.supabase
+      .from('users')
+      .select('points, height_cm')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (userErr) throw userErr;
+
+    const userUpdates = { points: (userRow?.points || 0) + 15 };
 
     // If logging weight, auto-update user weight and BMI
-    if (type === 'weight' && !family_member_id) {
-      const user = db.prepare('SELECT height_cm FROM users WHERE id = ?').get(req.user.id);
-      if (user && user.height_cm) {
-        const heightM = user.height_cm / 100;
-        const bmi = parseFloat((value / (heightM * heightM)).toFixed(1));
-        db.prepare('UPDATE users SET weight_kg = ? WHERE id = ?').run(value, req.user.id);
-        db.prepare(`
-          INSERT INTO vitals (user_id, type, value, unit, notes)
-          VALUES (?, 'bmi', ?, 'kg/m²', 'Auto calculated from weight')
-        `).run(req.user.id, bmi);
-      }
+    if (type === 'weight' && !family_member_id && userRow?.height_cm) {
+      const heightM = userRow.height_cm / 100;
+      const bmi = parseFloat((value / (heightM * heightM)).toFixed(1));
+      userUpdates.weight_kg = value;
+      const { error: bmiErr } = await db.supabase
+        .from('vitals')
+        .insert({
+          user_id: req.user.id,
+          type: 'bmi',
+          value: bmi,
+          unit: 'kg/m²',
+          notes: 'Auto calculated from weight'
+        });
+      if (bmiErr) throw bmiErr;
     }
+
+    const { error: updateErr } = await db.supabase
+      .from('users')
+      .update(userUpdates)
+      .eq('id', req.user.id);
+    if (updateErr) throw updateErr;
 
     res.status(201).json({
       success: true,
       message: 'Vital logged successfully! +15 points earned.',
-      vital: { id: result.lastInsertRowid, type, value, value_secondary, unit, notes }
+      vital: { id: inserted.id, type, value, value_secondary, unit, notes }
     });
   } catch (error) {
     console.error('Log vital error:', error);
@@ -96,7 +125,7 @@ router.post('/', authenticateToken, (req, res) => {
 });
 
 // Simulated Wearable Sync (Apple Health, Fitbit, Garmin, Noise)
-router.post('/sync-wearable', authenticateToken, (req, res) => {
+router.post('/sync-wearable', authenticateToken, async (req, res) => {
   try {
     const { device = 'Smart Watch' } = req.body;
 
@@ -107,19 +136,33 @@ router.post('/sync-wearable', authenticateToken, (req, res) => {
     const randomWater = Math.floor(2200 + Math.random() * 800);
     const randomCalories = Math.floor(1900 + Math.random() * 500);
 
-    const insertVital = db.prepare(`
-      INSERT INTO vitals (user_id, type, value, unit, notes)
-      VALUES (?, ?, ?, ?, ?)
-    `);
-
-    insertVital.run(req.user.id, 'steps', randomSteps, 'steps', `Synced from ${device}`);
-    insertVital.run(req.user.id, 'heart_rate', randomHR, 'bpm', `Resting HR from ${device}`);
-    insertVital.run(req.user.id, 'sleep', parseFloat(randomSleep), 'hrs', `Deep/REM tracked by ${device}`);
-    insertVital.run(req.user.id, 'water', randomWater, 'ml', `Hydration log from ${device}`);
-    insertVital.run(req.user.id, 'calories', randomCalories, 'kcal', `Active burn from ${device}`);
+    const { error: insertErr } = await db.supabase
+      .from('vitals')
+      .insert([
+        { user_id: req.user.id, type: 'steps', value: randomSteps, unit: 'steps', notes: `Synced from ${device}` },
+        { user_id: req.user.id, type: 'heart_rate', value: randomHR, unit: 'bpm', notes: `Resting HR from ${device}` },
+        { user_id: req.user.id, type: 'sleep', value: parseFloat(randomSleep), unit: 'hrs', notes: `Deep/REM tracked by ${device}` },
+        { user_id: req.user.id, type: 'water', value: randomWater, unit: 'ml', notes: `Hydration log from ${device}` },
+        { user_id: req.user.id, type: 'calories', value: randomCalories, unit: 'kcal', notes: `Active burn from ${device}` }
+      ]);
+    if (insertErr) throw insertErr;
 
     // Gamification points & streak
-    db.prepare('UPDATE users SET points = points + 35, streak_days = streak_days + 1 WHERE id = ?').run(req.user.id);
+    const { data: userRow, error: userErr } = await db.supabase
+      .from('users')
+      .select('points, streak_days')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (userErr) throw userErr;
+
+    const { error: updateErr } = await db.supabase
+      .from('users')
+      .update({
+        points: (userRow?.points || 0) + 35,
+        streak_days: (userRow?.streak_days || 0) + 1
+      })
+      .eq('id', req.user.id);
+    if (updateErr) throw updateErr;
 
     res.json({
       success: true,
@@ -139,9 +182,14 @@ router.post('/sync-wearable', authenticateToken, (req, res) => {
 });
 
 // Delete vital log
-router.delete('/:id', authenticateToken, (req, res) => {
+router.delete('/:id', authenticateToken, async (req, res) => {
   try {
-    db.prepare('DELETE FROM vitals WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+    const { error } = await db.supabase
+      .from('vitals')
+      .delete()
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id);
+    if (error) throw error;
     res.json({ success: true, message: 'Log deleted.' });
   } catch (error) {
     console.error('Delete vital error:', error);

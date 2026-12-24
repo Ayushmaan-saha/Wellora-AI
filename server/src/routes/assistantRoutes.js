@@ -72,9 +72,28 @@ router.post('/set-key', authenticateToken, async (req, res) => {
 });
 
 // ─── GET /api/assistant/conversations ─────────
-router.get('/conversations', authenticateToken, (req, res) => {
+router.get('/conversations', authenticateToken, async (req, res) => {
   try {
-    const convs = db.prepare(`
+    if (db.isSupabase) {
+      const { data: convs, error } = await db.supabase
+        .from('assistant_conversations')
+        .select('id, title, member_id, created_at, updated_at, assistant_messages(count)')
+        .eq('user_id', req.user.id)
+        .order('updated_at', { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      const formatted = (convs || []).map(c => ({
+        id: c.id,
+        title: c.title,
+        member_id: c.member_id,
+        created_at: c.created_at,
+        updated_at: c.updated_at,
+        message_count: c.assistant_messages?.[0]?.count ?? 0
+      }));
+      return res.json({ success: true, conversations: formatted });
+    }
+
+    const convs = await db.prepare(`
       SELECT c.id, c.title, c.member_id, c.created_at, c.updated_at,
              COUNT(m.id) AS message_count
       FROM assistant_conversations c
@@ -92,13 +111,33 @@ router.get('/conversations', authenticateToken, (req, res) => {
 });
 
 // ─── GET /api/assistant/conversations/:id ─────
-router.get('/conversations/:id', authenticateToken, (req, res) => {
+router.get('/conversations/:id', authenticateToken, async (req, res) => {
   try {
-    const conv = db.prepare('SELECT * FROM assistant_conversations WHERE id = ? AND user_id = ?')
+    if (db.isSupabase) {
+      const { data: conv, error: convErr } = await db.supabase
+        .from('assistant_conversations')
+        .select('*')
+        .eq('id', req.params.id)
+        .eq('user_id', req.user.id)
+        .maybeSingle();
+      if (convErr) throw convErr;
+      if (!conv) return res.status(404).json({ success: false, message: 'Conversation not found.' });
+
+      const { data: messages, error: msgErr } = await db.supabase
+        .from('assistant_messages')
+        .select('id, role, content, is_emergency, is_fallback, feedback, created_at')
+        .eq('conversation_id', conv.id)
+        .order('created_at', { ascending: true });
+      if (msgErr) throw msgErr;
+
+      return res.json({ success: true, conversation: conv, messages: messages || [] });
+    }
+
+    const conv = await db.prepare('SELECT * FROM assistant_conversations WHERE id = ? AND user_id = ?')
       .get(req.params.id, req.user.id);
     if (!conv) return res.status(404).json({ success: false, message: 'Conversation not found.' });
 
-    const messages = db.prepare(`
+    const messages = await db.prepare(`
       SELECT id, role, content, is_emergency, is_fallback, feedback, created_at
       FROM assistant_messages WHERE conversation_id = ? ORDER BY created_at ASC
     `).all(conv.id);
@@ -111,9 +150,19 @@ router.get('/conversations/:id', authenticateToken, (req, res) => {
 });
 
 // ─── DELETE /api/assistant/conversations/:id ──
-router.delete('/conversations/:id', authenticateToken, (req, res) => {
+router.delete('/conversations/:id', authenticateToken, async (req, res) => {
   try {
-    db.prepare('DELETE FROM assistant_conversations WHERE id = ? AND user_id = ?')
+    if (db.isSupabase) {
+      const { error } = await db.supabase
+        .from('assistant_conversations')
+        .delete()
+        .eq('id', req.params.id)
+        .eq('user_id', req.user.id);
+      if (error) throw error;
+      return res.json({ success: true, message: 'Conversation deleted.' });
+    }
+
+    await db.prepare('DELETE FROM assistant_conversations WHERE id = ? AND user_id = ?')
       .run(req.params.id, req.user.id);
     res.json({ success: true, message: 'Conversation deleted.' });
   } catch (e) {
@@ -123,13 +172,23 @@ router.delete('/conversations/:id', authenticateToken, (req, res) => {
 });
 
 // ─── POST /api/assistant/conversations ────────
-router.post('/conversations', authenticateToken, (req, res) => {
+router.post('/conversations', authenticateToken, async (req, res) => {
   try {
     const memberId = req.body.memberId || null;
-    const result = db.prepare(
+    if (db.isSupabase) {
+      const { data: conv, error } = await db.supabase
+        .from('assistant_conversations')
+        .insert({ user_id: req.user.id, member_id: memberId })
+        .select('*')
+        .single();
+      if (error) throw error;
+      return res.status(201).json({ success: true, conversation: conv });
+    }
+
+    const result = await db.prepare(
       'INSERT INTO assistant_conversations (user_id, member_id) VALUES (?, ?)'
     ).run(req.user.id, memberId);
-    const conv = db.prepare('SELECT * FROM assistant_conversations WHERE id = ?').get(result.lastInsertRowid);
+    const conv = await db.prepare('SELECT * FROM assistant_conversations WHERE id = ?').get(result.lastInsertRowid);
     res.status(201).json({ success: true, conversation: conv });
   } catch (e) {
     console.error('Create conversation error:', e);
@@ -146,16 +205,43 @@ router.post('/chat', authenticateToken, async (req, res) => {
     if (!message) return res.status(400).json({ success: false, message: 'Message cannot be empty.' });
 
     // Create or validate conversation
-    if (!conversationId) {
-      const newConv = db.prepare(
+    if (db.isSupabase) {
+      if (!conversationId) {
+        const { data: newConv, error } = await db.supabase
+          .from('assistant_conversations')
+          .insert({ user_id: req.user.id, member_id: memberId || null })
+          .select('id')
+          .single();
+        if (error) throw error;
+        conversationId = newConv.id;
+      } else {
+        const { data: conv, error: checkErr } = await db.supabase
+          .from('assistant_conversations')
+          .select('id')
+          .eq('id', conversationId)
+          .eq('user_id', req.user.id)
+          .maybeSingle();
+        if (checkErr) throw checkErr;
+        if (!conv) {
+          const { data: newConv, error: insertErr } = await db.supabase
+            .from('assistant_conversations')
+            .insert({ user_id: req.user.id, member_id: memberId || null })
+            .select('id')
+            .single();
+          if (insertErr) throw insertErr;
+          conversationId = newConv.id;
+        }
+      }
+    } else if (!conversationId) {
+      const newConv = await db.prepare(
         'INSERT INTO assistant_conversations (user_id, member_id) VALUES (?, ?)'
       ).run(req.user.id, memberId || null);
       conversationId = newConv.lastInsertRowid;
     } else {
-      const conv = db.prepare('SELECT id FROM assistant_conversations WHERE id = ? AND user_id = ?')
+      const conv = await db.prepare('SELECT id FROM assistant_conversations WHERE id = ? AND user_id = ?')
         .get(conversationId, req.user.id);
       if (!conv) {
-        const newConv = db.prepare(
+        const newConv = await db.prepare(
           'INSERT INTO assistant_conversations (user_id, member_id) VALUES (?, ?)'
         ).run(req.user.id, memberId || null);
         conversationId = newConv.lastInsertRowid;
@@ -184,11 +270,20 @@ router.post('/chat', authenticateToken, async (req, res) => {
 });
 
 // ─── POST /api/assistant/messages/:id/feedback ─
-router.post('/messages/:id/feedback', authenticateToken, (req, res) => {
+router.post('/messages/:id/feedback', authenticateToken, async (req, res) => {
   try {
     const { feedback } = req.body; // 1 = thumbs up, -1 = thumbs down
     if (![1, -1].includes(feedback)) return res.status(400).json({ success: false, message: 'Feedback must be 1 or -1.' });
-    db.prepare('UPDATE assistant_messages SET feedback = ? WHERE id = ? AND user_id = ?')
+    if (db.isSupabase) {
+      const { error } = await db.supabase
+        .from('assistant_messages')
+        .update({ feedback })
+        .eq('id', req.params.id)
+        .eq('user_id', req.user.id);
+      if (error) throw error;
+      return res.json({ success: true });
+    }
+    await db.prepare('UPDATE assistant_messages SET feedback = ? WHERE id = ? AND user_id = ?')
       .run(feedback, req.params.id, req.user.id);
     res.json({ success: true });
   } catch (e) {
@@ -293,8 +388,20 @@ router.get('/medicine-info/:name', authenticateToken, async (req, res) => {
 // ─── GET /api/assistant/explain-risk/:id ──────
 router.get('/explain-risk/:id', authenticateToken, async (req, res) => {
   try {
-    const risk = db.prepare('SELECT * FROM risks WHERE id = ? AND user_id = ?')
-      .get(req.params.id, req.user.id);
+    let risk;
+    if (db.isSupabase) {
+      const { data, error } = await db.supabase
+        .from('risks')
+        .select('*')
+        .eq('id', req.params.id)
+        .eq('user_id', req.user.id)
+        .maybeSingle();
+      if (error) throw error;
+      risk = data;
+    } else {
+      risk = await db.prepare('SELECT * FROM risks WHERE id = ? AND user_id = ?')
+        .get(req.params.id, req.user.id);
+    }
     if (!risk) return res.status(404).json({ success: false, message: 'Risk not found.' });
 
     const explanation = await explainRiskScore({

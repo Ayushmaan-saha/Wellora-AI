@@ -4,18 +4,21 @@ const db = require('../config/db');
 const { authenticateToken } = require('../middleware/auth');
 
 // Get all Community Challenges
-router.get('/challenges', authenticateToken, (req, res) => {
+router.get('/challenges', authenticateToken, async (req, res) => {
   try {
-    const challenges = db.prepare('SELECT * FROM challenges ORDER BY reward_points DESC').all();
+    const [{ data: challenges, error: cErr }, { data: userChallenges, error: ucErr }] = await Promise.all([
+      db.supabase.from('challenges').select('*').order('reward_points', { ascending: false }),
+      db.supabase.from('user_challenges').select('challenge_id, current_progress, status').eq('user_id', req.user.id)
+    ]);
+    if (cErr) throw cErr;
+    if (ucErr) throw ucErr;
 
-    // Check which challenges the user has joined
-    const userChallenges = db.prepare('SELECT challenge_id, current_progress, status FROM user_challenges WHERE user_id = ?').all(req.user.id);
     const userMap = {};
-    userChallenges.forEach(uc => {
+    (userChallenges || []).forEach(uc => {
       userMap[uc.challenge_id] = uc;
     });
 
-    const enriched = challenges.map(c => ({
+    const enriched = (challenges || []).map(c => ({
       ...c,
       isJoined: Boolean(userMap[c.id]),
       userProgress: userMap[c.id] ? userMap[c.id].current_progress : 0,
@@ -30,21 +33,38 @@ router.get('/challenges', authenticateToken, (req, res) => {
 });
 
 // Join a Challenge
-router.post('/challenges/:id/join', authenticateToken, (req, res) => {
+router.post('/challenges/:id/join', authenticateToken, async (req, res) => {
   try {
     const challengeId = req.params.id;
-    const existing = db.prepare('SELECT id FROM user_challenges WHERE user_id = ? AND challenge_id = ?').get(req.user.id, challengeId);
+    const { data: existing, error: exErr } = await db.supabase
+      .from('user_challenges')
+      .select('id')
+      .eq('user_id', req.user.id)
+      .eq('challenge_id', challengeId)
+      .maybeSingle();
+    if (exErr) throw exErr;
 
     if (existing) {
       return res.status(400).json({ success: false, message: 'You have already joined this challenge!' });
     }
 
-    db.prepare(`
-      INSERT INTO user_challenges (user_id, challenge_id, current_progress, status)
-      VALUES (?, ?, 0, 'active')
-    `).run(req.user.id, challengeId);
+    const { error: insertErr } = await db.supabase
+      .from('user_challenges')
+      .insert({ user_id: req.user.id, challenge_id: challengeId, current_progress: 0, status: 'active' });
+    if (insertErr) throw insertErr;
 
-    db.prepare('UPDATE challenges SET participants_count = participants_count + 1 WHERE id = ?').run(challengeId);
+    const { data: challenge } = await db.supabase
+      .from('challenges')
+      .select('participants_count')
+      .eq('id', challengeId)
+      .maybeSingle();
+    if (challenge) {
+      const { error: updErr } = await db.supabase
+        .from('challenges')
+        .update({ participants_count: (challenge.participants_count || 0) + 1 })
+        .eq('id', challengeId);
+      if (updErr) throw updErr;
+    }
 
     res.json({ success: true, message: 'Challenge joined! Let us build healthier habits together.' });
   } catch (error) {
@@ -54,26 +74,36 @@ router.post('/challenges/:id/join', authenticateToken, (req, res) => {
 });
 
 // Get Community Posts Feed
-router.get('/posts', (req, res) => {
+router.get('/posts', async (req, res) => {
   try {
     const { category } = req.query;
-    let query = 'SELECT * FROM community_posts WHERE 1=1';
-    const params = [];
+    let query = db.supabase.from('community_posts').select('*');
 
     if (category && category !== 'All') {
-      query += ' AND category = ?';
-      params.push(category);
+      query = query.eq('category', category);
     }
 
-    query += ' ORDER BY created_at DESC';
+    const { data: posts, error: pErr } = await query.order('created_at', { ascending: false });
+    if (pErr) throw pErr;
 
-    const posts = db.prepare(query).all(...params);
+    const postIds = (posts || []).map(p => p.id);
+    const commentsByPost = {};
+    if (postIds.length > 0) {
+      const { data: allComments, error: cErr } = await db.supabase
+        .from('community_comments')
+        .select('*')
+        .in('post_id', postIds)
+        .order('created_at', { ascending: true });
+      if (cErr) throw cErr;
+      for (const c of allComments || []) {
+        if (!commentsByPost[c.post_id]) commentsByPost[c.post_id] = [];
+        commentsByPost[c.post_id].push(c);
+      }
+    }
 
-    // Fetch comments for each post
-    const getComments = db.prepare('SELECT * FROM community_comments WHERE post_id = ? ORDER BY created_at ASC');
-    const enrichedPosts = posts.map(p => ({
+    const enrichedPosts = (posts || []).map(p => ({
       ...p,
-      comments: getComments.all(p.id)
+      comments: commentsByPost[p.id] || []
     }));
 
     res.json({ success: true, posts: enrichedPosts });
@@ -84,7 +114,7 @@ router.get('/posts', (req, res) => {
 });
 
 // Create Community Post (with anonymous toggle)
-router.post('/posts', authenticateToken, (req, res) => {
+router.post('/posts', authenticateToken, async (req, res) => {
   try {
     const { title, content, category = 'General', is_anonymous = 0 } = req.body;
 
@@ -92,31 +122,44 @@ router.post('/posts', authenticateToken, (req, res) => {
       return res.status(400).json({ success: false, message: 'Title and content are required.' });
     }
 
-    const user = db.prepare('SELECT name FROM users WHERE id = ?').get(req.user.id);
+    const { data: user, error: uErr } = await db.supabase
+      .from('users')
+      .select('name, points')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (uErr) throw uErr;
+
     const authorName = is_anonymous ? 'Anonymous Member' : (user ? user.name : 'Wellora Member');
     const authorAvatar = is_anonymous ? '' : 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=120';
 
-    const result = db.prepare(`
-      INSERT INTO community_posts (
-        user_id, author_name, author_avatar, is_anonymous, category, title, content, likes_count, comments_count
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0)
-    `).run(
-      req.user.id,
-      authorName,
-      authorAvatar,
-      is_anonymous ? 1 : 0,
-      category,
-      title,
-      content
-    );
+    const { data: inserted, error: insertErr } = await db.supabase
+      .from('community_posts')
+      .insert({
+        user_id: req.user.id,
+        author_name: authorName,
+        author_avatar: authorAvatar,
+        is_anonymous: is_anonymous ? 1 : 0,
+        category,
+        title,
+        content,
+        likes_count: 0,
+        comments_count: 0
+      })
+      .select('id')
+      .single();
+    if (insertErr) throw insertErr;
 
     // Reward points for community contribution
-    db.prepare('UPDATE users SET points = points + 20 WHERE id = ?').run(req.user.id);
+    const { error: ptsErr } = await db.supabase
+      .from('users')
+      .update({ points: (user?.points || 0) + 20 })
+      .eq('id', req.user.id);
+    if (ptsErr) throw ptsErr;
 
     res.status(201).json({
       success: true,
       message: 'Post published to the Wellora Community! +20 points earned.',
-      postId: result.lastInsertRowid
+      postId: inserted.id
     });
   } catch (error) {
     console.error('Create post error:', error);
@@ -125,11 +168,26 @@ router.post('/posts', authenticateToken, (req, res) => {
 });
 
 // Like a post
-router.post('/posts/:id/like', authenticateToken, (req, res) => {
+router.post('/posts/:id/like', authenticateToken, async (req, res) => {
   try {
-    db.prepare('UPDATE community_posts SET likes_count = likes_count + 1 WHERE id = ?').run(req.params.id);
-    const post = db.prepare('SELECT likes_count FROM community_posts WHERE id = ?').get(req.params.id);
-    res.json({ success: true, likes_count: post.likes_count });
+    const { data: post, error: getErr } = await db.supabase
+      .from('community_posts')
+      .select('likes_count')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (getErr) throw getErr;
+    if (!post) {
+      return res.status(404).json({ success: false, message: 'Post not found.' });
+    }
+
+    const newLikes = (post.likes_count || 0) + 1;
+    const { error: updErr } = await db.supabase
+      .from('community_posts')
+      .update({ likes_count: newLikes })
+      .eq('id', req.params.id);
+    if (updErr) throw updErr;
+
+    res.json({ success: true, likes_count: newLikes });
   } catch (error) {
     console.error('Like post error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -137,28 +195,52 @@ router.post('/posts/:id/like', authenticateToken, (req, res) => {
 });
 
 // Add comment to post
-router.post('/posts/:id/comment', authenticateToken, (req, res) => {
+router.post('/posts/:id/comment', authenticateToken, async (req, res) => {
   try {
     const { content } = req.body;
     if (!content) {
       return res.status(400).json({ success: false, message: 'Comment content is required.' });
     }
 
-    const user = db.prepare('SELECT name FROM users WHERE id = ?').get(req.user.id);
+    const { data: user, error: uErr } = await db.supabase
+      .from('users')
+      .select('name')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (uErr) throw uErr;
+
     const authorName = user ? user.name : 'Community Member';
 
-    const result = db.prepare(`
-      INSERT INTO community_comments (post_id, user_id, author_name, content)
-      VALUES (?, ?, ?, ?)
-    `).run(req.params.id, req.user.id, authorName, content);
+    const { data: inserted, error: insertErr } = await db.supabase
+      .from('community_comments')
+      .insert({
+        post_id: req.params.id,
+        user_id: req.user.id,
+        author_name: authorName,
+        content
+      })
+      .select('id')
+      .single();
+    if (insertErr) throw insertErr;
 
-    db.prepare('UPDATE community_posts SET comments_count = comments_count + 1 WHERE id = ?').run(req.params.id);
+    const { data: post } = await db.supabase
+      .from('community_posts')
+      .select('comments_count')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (post) {
+      const { error: updErr } = await db.supabase
+        .from('community_posts')
+        .update({ comments_count: (post.comments_count || 0) + 1 })
+        .eq('id', req.params.id);
+      if (updErr) throw updErr;
+    }
 
     res.status(201).json({
       success: true,
       message: 'Comment added.',
       comment: {
-        id: result.lastInsertRowid,
+        id: inserted.id,
         post_id: req.params.id,
         author_name: authorName,
         content,

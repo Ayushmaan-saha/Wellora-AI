@@ -5,6 +5,42 @@ const jwt = require('jsonwebtoken');
 const db = require('../config/db');
 const { JWT_SECRET, authenticateToken } = require('../middleware/auth');
 
+function parseJsonField(val, fallback) {
+  if (val == null) return fallback;
+  if (typeof val === 'object') return val;
+  try {
+    return JSON.parse(val);
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function buildSafeUser(user) {
+  return {
+    id: user.id,
+    name: user.name,
+    email: user.email,
+    role: user.role,
+    phone: user.phone,
+    age: user.age,
+    gender: user.gender,
+    blood_group: user.blood_group,
+    height_cm: user.height_cm,
+    weight_kg: user.weight_kg,
+    conditions: parseJsonField(user.conditions, []),
+    health_goals: parseJsonField(user.health_goals, []),
+    allergies: parseJsonField(user.allergies, []),
+    emergency_contact: parseJsonField(user.emergency_contact, {}),
+    current_mode: user.current_mode,
+    points: user.points,
+    streak_days: user.streak_days,
+    health_score: user.health_score,
+    plan: user.plan,
+    two_factor_enabled: Boolean(user.two_factor_enabled),
+    consent_settings: parseJsonField(user.consent_settings, {})
+  };
+}
+
 // Signup
 router.post('/signup', async (req, res) => {
   try {
@@ -14,39 +50,52 @@ router.post('/signup', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Name, email, and password are required.' });
     }
 
-    const existingUser = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+    const { data: existingUser, error: existingErr } = await db.supabase
+      .from('users')
+      .select('id')
+      .eq('email', email)
+      .maybeSingle();
+    if (existingErr) throw existingErr;
     if (existingUser) {
       return res.status(400).json({ success: false, message: 'An account with this email already exists.' });
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
-    const result = db.prepare(`
-      INSERT INTO users (
-        name, email, password, role, age, gender, phone, blood_group, height_cm, weight_kg,
-        conditions, health_goals, current_mode, points, streak_days, health_score, plan
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'standard', 350, 1, 80, 'free')
-    `).run(
-      name,
-      email,
-      hashedPassword,
-      role,
-      age || 30,
-      gender || 'Other',
-      phone || '',
-      bloodGroup || 'O+',
-      height || 170,
-      weight || 70,
-      JSON.stringify(conditions),
-      JSON.stringify(healthGoals)
-    );
-
-    const userId = result.lastInsertRowid;
-    const user = db.prepare('SELECT id, name, email, role, current_mode, points, streak_days, health_score, plan FROM users WHERE id = ?').get(userId);
+    const { data: user, error: insertErr } = await db.supabase
+      .from('users')
+      .insert({
+        name,
+        email,
+        password: hashedPassword,
+        role,
+        age: age || 30,
+        gender: gender || 'Other',
+        phone: phone || '',
+        blood_group: bloodGroup || 'O+',
+        height_cm: height || 170,
+        weight_kg: weight || 70,
+        conditions: JSON.stringify(conditions),
+        health_goals: JSON.stringify(healthGoals),
+        current_mode: 'standard',
+        points: 350,
+        streak_days: 1,
+        health_score: 80,
+        plan: 'free'
+      })
+      .select('id, name, email, role, current_mode, points, streak_days, health_score, plan')
+      .single();
+    if (insertErr) throw insertErr;
 
     // Audit log
-    db.prepare('INSERT INTO audit_logs (user_id, action, ip_address, user_agent) VALUES (?, ?, ?, ?)').run(
-      userId, 'User Registered', req.ip || '127.0.0.1', req.headers['user-agent'] || 'Browser'
-    );
+    const { error: auditErr } = await db.supabase
+      .from('audit_logs')
+      .insert({
+        user_id: user.id,
+        action: 'User Registered',
+        ip_address: req.ip || '127.0.0.1',
+        user_agent: req.headers['user-agent'] || 'Browser'
+      });
+    if (auditErr) console.warn('Signup audit log warning:', auditErr.message);
 
     const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
 
@@ -71,7 +120,12 @@ router.post('/login', async (req, res) => {
       return res.status(400).json({ success: false, message: 'Email and password are required.' });
     }
 
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+    const { data: user, error: userErr } = await db.supabase
+      .from('users')
+      .select('*')
+      .eq('email', email)
+      .maybeSingle();
+    if (userErr) throw userErr;
     if (!user) {
       return res.status(401).json({ success: false, message: 'Invalid email or password.' });
     }
@@ -82,41 +136,23 @@ router.post('/login', async (req, res) => {
     }
 
     // Audit log
-    db.prepare('INSERT INTO audit_logs (user_id, action, ip_address, user_agent) VALUES (?, ?, ?, ?)').run(
-      user.id, 'User Logged In', req.ip || '127.0.0.1', req.headers['user-agent'] || 'Browser'
-    );
+    const { error: auditErr } = await db.supabase
+      .from('audit_logs')
+      .insert({
+        user_id: user.id,
+        action: 'User Logged In',
+        ip_address: req.ip || '127.0.0.1',
+        user_agent: req.headers['user-agent'] || 'Browser'
+      });
+    if (auditErr) console.warn('Login audit log warning:', auditErr.message);
 
     const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
-
-    const safeUser = {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      phone: user.phone,
-      age: user.age,
-      gender: user.gender,
-      blood_group: user.blood_group,
-      height_cm: user.height_cm,
-      weight_kg: user.weight_kg,
-      conditions: JSON.parse(user.conditions || '[]'),
-      health_goals: JSON.parse(user.health_goals || '[]'),
-      allergies: JSON.parse(user.allergies || '[]'),
-      emergency_contact: JSON.parse(user.emergency_contact || '{}'),
-      current_mode: user.current_mode,
-      points: user.points,
-      streak_days: user.streak_days,
-      health_score: user.health_score,
-      plan: user.plan,
-      two_factor_enabled: Boolean(user.two_factor_enabled),
-      consent_settings: JSON.parse(user.consent_settings || '{}')
-    };
 
     res.json({
       success: true,
       message: 'Logged in successfully!',
       token,
-      user: safeUser
+      user: buildSafeUser(user)
     });
   } catch (error) {
     console.error('Login error:', error);
@@ -125,38 +161,19 @@ router.post('/login', async (req, res) => {
 });
 
 // Get Current User (Me)
-router.get('/me', authenticateToken, (req, res) => {
+router.get('/me', authenticateToken, async (req, res) => {
   try {
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+    const { data: user, error } = await db.supabase
+      .from('users')
+      .select('*')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (error) throw error;
     if (!user) {
       return res.status(404).json({ success: false, message: 'User not found.' });
     }
 
-    const safeUser = {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role,
-      phone: user.phone,
-      age: user.age,
-      gender: user.gender,
-      blood_group: user.blood_group,
-      height_cm: user.height_cm,
-      weight_kg: user.weight_kg,
-      conditions: JSON.parse(user.conditions || '[]'),
-      health_goals: JSON.parse(user.health_goals || '[]'),
-      allergies: JSON.parse(user.allergies || '[]'),
-      emergency_contact: JSON.parse(user.emergency_contact || '{}'),
-      current_mode: user.current_mode,
-      points: user.points,
-      streak_days: user.streak_days,
-      health_score: user.health_score,
-      plan: user.plan,
-      two_factor_enabled: Boolean(user.two_factor_enabled),
-      consent_settings: JSON.parse(user.consent_settings || '{}')
-    };
-
-    res.json({ success: true, user: safeUser });
+    res.json({ success: true, user: buildSafeUser(user) });
   } catch (error) {
     console.error('Get me error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -164,7 +181,7 @@ router.get('/me', authenticateToken, (req, res) => {
 });
 
 // Update Mode (standard, student, professional, elderly, chronic, fitness)
-router.patch('/mode', authenticateToken, (req, res) => {
+router.patch('/mode', authenticateToken, async (req, res) => {
   try {
     const { mode } = req.body;
     const validModes = ['standard', 'student', 'professional', 'elderly', 'chronic', 'fitness'];
@@ -172,7 +189,12 @@ router.patch('/mode', authenticateToken, (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid customer mode.' });
     }
 
-    db.prepare('UPDATE users SET current_mode = ? WHERE id = ?').run(mode, req.user.id);
+    const { error } = await db.supabase
+      .from('users')
+      .update({ current_mode: mode })
+      .eq('id', req.user.id);
+    if (error) throw error;
+
     res.json({ success: true, message: `Switched to ${mode} mode`, current_mode: mode });
   } catch (error) {
     console.error('Update mode error:', error);

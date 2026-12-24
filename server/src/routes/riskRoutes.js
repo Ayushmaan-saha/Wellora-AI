@@ -4,10 +4,16 @@ const db = require('../config/db');
 const { authenticateToken } = require('../middleware/auth');
 
 // Get all active risk alerts for user
-router.get('/', authenticateToken, (req, res) => {
+router.get('/', authenticateToken, async (req, res) => {
   try {
-    const risks = db.prepare('SELECT * FROM risks WHERE user_id = ? ORDER BY detected_at DESC').all(req.user.id);
-    const parsedRisks = risks.map(r => ({
+    const { data: risks, error } = await db.supabase
+      .from('risks')
+      .select('*')
+      .eq('user_id', req.user.id)
+      .order('detected_at', { ascending: false });
+    if (error) throw error;
+
+    const parsedRisks = (risks || []).map(r => ({
       ...r,
       recommendations: JSON.parse(r.recommendations || '[]')
     }));

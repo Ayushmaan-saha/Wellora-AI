@@ -4,38 +4,30 @@ const db = require('../config/db');
 const { authenticateToken } = require('../middleware/auth');
 
 // Update profile details
-router.put('/profile', authenticateToken, (req, res) => {
+router.put('/profile', authenticateToken, async (req, res) => {
   try {
     const { name, phone, age, gender, blood_group, height_cm, weight_kg, conditions, health_goals, allergies, emergency_contact } = req.body;
 
-    db.prepare(`
-      UPDATE users SET
-        name = COALESCE(?, name),
-        phone = COALESCE(?, phone),
-        age = COALESCE(?, age),
-        gender = COALESCE(?, gender),
-        blood_group = COALESCE(?, blood_group),
-        height_cm = COALESCE(?, height_cm),
-        weight_kg = COALESCE(?, weight_kg),
-        conditions = COALESCE(?, conditions),
-        health_goals = COALESCE(?, health_goals),
-        allergies = COALESCE(?, allergies),
-        emergency_contact = COALESCE(?, emergency_contact)
-      WHERE id = ?
-    `).run(
-      name,
-      phone,
-      age,
-      gender,
-      blood_group,
-      height_cm,
-      weight_kg,
-      conditions ? JSON.stringify(conditions) : null,
-      health_goals ? JSON.stringify(healthGoals || health_goals) : null,
-      allergies ? JSON.stringify(allergies) : null,
-      emergency_contact ? JSON.stringify(emergency_contact) : null,
-      req.user.id
-    );
+    const updates = {};
+    if (name !== undefined) updates.name = name;
+    if (phone !== undefined) updates.phone = phone;
+    if (age !== undefined) updates.age = age;
+    if (gender !== undefined) updates.gender = gender;
+    if (blood_group !== undefined) updates.blood_group = blood_group;
+    if (height_cm !== undefined) updates.height_cm = height_cm;
+    if (weight_kg !== undefined) updates.weight_kg = weight_kg;
+    if (conditions !== undefined) updates.conditions = JSON.stringify(conditions);
+    if (health_goals !== undefined) updates.health_goals = JSON.stringify(health_goals);
+    if (allergies !== undefined) updates.allergies = JSON.stringify(allergies);
+    if (emergency_contact !== undefined) updates.emergency_contact = JSON.stringify(emergency_contact);
+
+    if (Object.keys(updates).length > 0) {
+      const { error: updateErr } = await db.supabase
+        .from('users')
+        .update(updates)
+        .eq('id', req.user.id);
+      if (updateErr) throw updateErr;
+    }
 
     // Re-calculate BMI and health score
     if (height_cm && weight_kg) {
@@ -45,16 +37,32 @@ router.put('/profile', authenticateToken, (req, res) => {
       if (bmi >= 18.5 && bmi <= 24.9) healthScore += 5;
       else healthScore -= 5;
 
-      db.prepare('UPDATE users SET health_score = ? WHERE id = ?').run(healthScore, req.user.id);
-      db.prepare(`
-        INSERT INTO vitals (user_id, type, value, unit, notes)
-        VALUES (?, 'bmi', ?, 'kg/m²', 'Profile update auto-calc')
-      `).run(req.user.id, bmi);
+      const { error: scoreErr } = await db.supabase
+        .from('users')
+        .update({ health_score: healthScore })
+        .eq('id', req.user.id);
+      if (scoreErr) throw scoreErr;
+
+      const { error: bmiErr } = await db.supabase
+        .from('vitals')
+        .insert({
+          user_id: req.user.id,
+          type: 'bmi',
+          value: bmi,
+          unit: 'kg/m²',
+          notes: 'Profile update auto-calc'
+        });
+      if (bmiErr) throw bmiErr;
     }
 
-    db.prepare('INSERT INTO audit_logs (user_id, action, ip_address) VALUES (?, ?, ?)').run(
-      req.user.id, 'Updated Profile Information', req.ip || '127.0.0.1'
-    );
+    const { error: auditErr } = await db.supabase
+      .from('audit_logs')
+      .insert({
+        user_id: req.user.id,
+        action: 'Updated Profile Information',
+        ip_address: req.ip || '127.0.0.1'
+      });
+    if (auditErr) console.warn('Profile audit log warning:', auditErr.message);
 
     res.json({ success: true, message: 'Profile updated successfully.' });
   } catch (error) {
@@ -64,7 +72,7 @@ router.put('/profile', authenticateToken, (req, res) => {
 });
 
 // Update Subscription Plan (mock checkout upgrade)
-router.post('/plan', authenticateToken, (req, res) => {
+router.post('/plan', authenticateToken, async (req, res) => {
   try {
     const { plan } = req.body;
     const validPlans = ['free', 'premium_individual', 'premium_family', 'corporate'];
@@ -72,12 +80,21 @@ router.post('/plan', authenticateToken, (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid plan.' });
     }
 
-    db.prepare('UPDATE users SET plan = ? WHERE id = ?').run(plan, req.user.id);
+    const { error: planErr } = await db.supabase
+      .from('users')
+      .update({ plan })
+      .eq('id', req.user.id);
+    if (planErr) throw planErr;
 
-    db.prepare(`
-      INSERT INTO notifications (user_id, title, message, type)
-      VALUES (?, 'Subscription Updated', ?, 'reward')
-    `).run(req.user.id, `You have successfully switched to the ${plan.replace('_', ' ').toUpperCase()} plan!`);
+    const { error: notifErr } = await db.supabase
+      .from('notifications')
+      .insert({
+        user_id: req.user.id,
+        title: 'Subscription Updated',
+        message: `You have successfully switched to the ${plan.replace('_', ' ').toUpperCase()} plan!`,
+        type: 'reward'
+      });
+    if (notifErr) console.warn('Plan notification warning:', notifErr.message);
 
     res.json({ success: true, message: `Plan upgraded to ${plan}`, plan });
   } catch (error) {
@@ -87,20 +104,25 @@ router.post('/plan', authenticateToken, (req, res) => {
 });
 
 // Update Privacy / Consent Settings
-router.patch('/consent', authenticateToken, (req, res) => {
+router.patch('/consent', authenticateToken, async (req, res) => {
   try {
     const { consent_settings, two_factor_enabled } = req.body;
+    const updates = {};
 
     if (consent_settings !== undefined) {
-      db.prepare('UPDATE users SET consent_settings = ? WHERE id = ?').run(
-        JSON.stringify(consent_settings), req.user.id
-      );
+      updates.consent_settings = JSON.stringify(consent_settings);
     }
 
     if (two_factor_enabled !== undefined) {
-      db.prepare('UPDATE users SET two_factor_enabled = ? WHERE id = ?').run(
-        two_factor_enabled ? 1 : 0, req.user.id
-      );
+      updates.two_factor_enabled = two_factor_enabled ? 1 : 0;
+    }
+
+    if (Object.keys(updates).length > 0) {
+      const { error } = await db.supabase
+        .from('users')
+        .update(updates)
+        .eq('id', req.user.id);
+      if (error) throw error;
     }
 
     res.json({ success: true, message: 'Privacy & Security settings updated.' });
@@ -111,25 +133,38 @@ router.patch('/consent', authenticateToken, (req, res) => {
 });
 
 // Download Complete User Data (GDPR / Privacy Compliance)
-router.get('/export-data', authenticateToken, (req, res) => {
+router.get('/export-data', authenticateToken, async (req, res) => {
   try {
-    const user = db.prepare('SELECT id, name, email, phone, age, gender, blood_group, height_cm, weight_kg, current_mode, points, streak_days, plan, created_at FROM users WHERE id = ?').get(req.user.id);
-    const family = db.prepare('SELECT * FROM family_members WHERE user_id = ?').all(req.user.id);
-    const vitals = db.prepare('SELECT * FROM vitals WHERE user_id = ? ORDER BY logged_at DESC').all(req.user.id);
-    const medicines = db.prepare('SELECT * FROM medicines WHERE user_id = ?').all(req.user.id);
-    const records = db.prepare('SELECT * FROM records WHERE user_id = ?').all(req.user.id);
-    const appointments = db.prepare('SELECT * FROM appointments WHERE user_id = ?').all(req.user.id);
-    const auditLogs = db.prepare('SELECT * FROM audit_logs WHERE user_id = ? ORDER BY timestamp DESC').all(req.user.id);
+    const [
+      { data: user, error: userErr },
+      { data: family, error: famErr },
+      { data: vitals, error: vitalsErr },
+      { data: medicines, error: medsErr },
+      { data: records, error: recErr },
+      { data: appointments, error: apptErr },
+      { data: auditLogs, error: auditErr }
+    ] = await Promise.all([
+      db.supabase.from('users').select('id, name, email, phone, age, gender, blood_group, height_cm, weight_kg, current_mode, points, streak_days, plan, created_at').eq('id', req.user.id).maybeSingle(),
+      db.supabase.from('family_members').select('*').eq('user_id', req.user.id),
+      db.supabase.from('vitals').select('*').eq('user_id', req.user.id).order('logged_at', { ascending: false }),
+      db.supabase.from('medicines').select('*').eq('user_id', req.user.id),
+      db.supabase.from('records').select('*').eq('user_id', req.user.id),
+      db.supabase.from('appointments').select('*').eq('user_id', req.user.id),
+      db.supabase.from('audit_logs').select('*').eq('user_id', req.user.id).order('timestamp', { ascending: false })
+    ]);
+
+    const firstErr = userErr || famErr || vitalsErr || medsErr || recErr || apptErr || auditErr;
+    if (firstErr) throw firstErr;
 
     const exportBundle = {
       exportTimestamp: new Date().toISOString(),
       user,
-      familyMembers: family,
-      vitalsHistory: vitals,
-      medicinesSchedule: medicines,
-      medicalRecordsVault: records,
-      appointmentsHistory: appointments,
-      securityAuditLogs: auditLogs
+      familyMembers: family || [],
+      vitalsHistory: vitals || [],
+      medicinesSchedule: medicines || [],
+      medicalRecordsVault: records || [],
+      appointmentsHistory: appointments || [],
+      securityAuditLogs: auditLogs || []
     };
 
     res.json({ success: true, data: exportBundle });
@@ -140,10 +175,16 @@ router.get('/export-data', authenticateToken, (req, res) => {
 });
 
 // Get Audit Logs
-router.get('/audit-logs', authenticateToken, (req, res) => {
+router.get('/audit-logs', authenticateToken, async (req, res) => {
   try {
-    const logs = db.prepare('SELECT * FROM audit_logs WHERE user_id = ? ORDER BY timestamp DESC LIMIT 30').all(req.user.id);
-    res.json({ success: true, logs });
+    const { data: logs, error } = await db.supabase
+      .from('audit_logs')
+      .select('*')
+      .eq('user_id', req.user.id)
+      .order('timestamp', { ascending: false })
+      .limit(30);
+    if (error) throw error;
+    res.json({ success: true, logs: logs || [] });
   } catch (error) {
     console.error('Audit logs error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -151,10 +192,15 @@ router.get('/audit-logs', authenticateToken, (req, res) => {
 });
 
 // --- FAMILY MEMBERS CRUD ---
-router.get('/family', authenticateToken, (req, res) => {
+router.get('/family', authenticateToken, async (req, res) => {
   try {
-    const members = db.prepare('SELECT * FROM family_members WHERE user_id = ? ORDER BY created_at DESC').all(req.user.id);
-    const parsed = members.map(m => ({
+    const { data: members, error } = await db.supabase
+      .from('family_members')
+      .select('*')
+      .eq('user_id', req.user.id)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+    const parsed = (members || []).map(m => ({
       ...m,
       conditions: JSON.parse(m.conditions || '[]'),
       allergies: JSON.parse(m.allergies || '[]')
@@ -166,7 +212,7 @@ router.get('/family', authenticateToken, (req, res) => {
   }
 });
 
-router.post('/family', authenticateToken, (req, res) => {
+router.post('/family', authenticateToken, async (req, res) => {
   try {
     const { name, relation, age, gender, blood_group, conditions = [], allergies = [], emergency_contact, avatar } = req.body;
     if (!name || !relation) {
@@ -175,26 +221,28 @@ router.post('/family', authenticateToken, (req, res) => {
 
     const defaultAvatar = avatar || (gender === 'Female' ? 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=150' : 'https://images.unsplash.com/photo-1506794778202-cad84cf45f1d?w=150');
 
-    const result = db.prepare(`
-      INSERT INTO family_members (user_id, name, relation, age, gender, blood_group, conditions, allergies, emergency_contact, avatar)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      req.user.id,
-      name,
-      relation,
-      age || 30,
-      gender || 'Other',
-      blood_group || 'O+',
-      JSON.stringify(conditions),
-      JSON.stringify(allergies),
-      emergency_contact || '',
-      defaultAvatar
-    );
+    const { data: inserted, error } = await db.supabase
+      .from('family_members')
+      .insert({
+        user_id: req.user.id,
+        name,
+        relation,
+        age: age || 30,
+        gender: gender || 'Other',
+        blood_group: blood_group || 'O+',
+        conditions: JSON.stringify(conditions),
+        allergies: JSON.stringify(allergies),
+        emergency_contact: emergency_contact || '',
+        avatar: defaultAvatar
+      })
+      .select('id')
+      .single();
+    if (error) throw error;
 
     res.status(201).json({
       success: true,
       message: 'Family member added successfully.',
-      familyMember: { id: result.lastInsertRowid, name, relation, age, gender, blood_group, conditions, allergies, avatar: defaultAvatar }
+      familyMember: { id: inserted.id, name, relation, age, gender, blood_group, conditions, allergies, avatar: defaultAvatar }
     });
   } catch (error) {
     console.error('Add family error:', error);
@@ -202,9 +250,14 @@ router.post('/family', authenticateToken, (req, res) => {
   }
 });
 
-router.delete('/family/:id', authenticateToken, (req, res) => {
+router.delete('/family/:id', authenticateToken, async (req, res) => {
   try {
-    db.prepare('DELETE FROM family_members WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+    const { error } = await db.supabase
+      .from('family_members')
+      .delete()
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id);
+    if (error) throw error;
     res.json({ success: true, message: 'Family member removed.' });
   } catch (error) {
     console.error('Delete family error:', error);

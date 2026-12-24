@@ -4,27 +4,27 @@ const db = require('../config/db');
 const { authenticateToken } = require('../middleware/auth');
 
 // Get all verified doctors with filters
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
     const { specialty, search } = req.query;
-    let query = 'SELECT * FROM doctors WHERE 1=1';
-    const params = [];
+    let query = db.supabase.from('doctors').select('*');
 
     if (specialty && specialty !== 'All') {
-      query += ' AND specialty LIKE ?';
-      params.push(`%${specialty}%`);
+      const safeSpec = String(specialty).replace(/[%_,]/g, '');
+      if (safeSpec) query = query.ilike('specialty', `%${safeSpec}%`);
     }
 
     if (search) {
-      query += ' AND (name LIKE ? OR hospital_name LIKE ? OR location LIKE ? OR specialty LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+      const safe = String(search).replace(/[%_,]/g, '');
+      if (safe) {
+        query = query.or(`name.ilike.%${safe}%,hospital_name.ilike.%${safe}%,location.ilike.%${safe}%,specialty.ilike.%${safe}%`);
+      }
     }
 
-    query += ' ORDER BY rating DESC';
+    const { data: doctors, error } = await query.order('rating', { ascending: false });
+    if (error) throw error;
 
-    const doctors = db.prepare(query).all(...params);
-
-    const parsedDocs = doctors.map(d => ({
+    const parsedDocs = (doctors || []).map(d => ({
       ...d,
       available_days: JSON.parse(d.available_days || '[]'),
       available_slots: JSON.parse(d.available_slots || '[]')
@@ -38,14 +38,24 @@ router.get('/', (req, res) => {
 });
 
 // Get Doctor Health Articles
-router.get('/articles', (req, res) => {
+router.get('/articles', async (req, res) => {
   try {
-    const articles = db.prepare(`
-      SELECT a.*, d.name as doctor_name, d.specialty, d.hospital_name, d.image_url as doctor_image
-      FROM doctor_articles a
-      JOIN doctors d ON a.doctor_id = d.id
-      ORDER BY a.published_at DESC
-    `).all();
+    const { data: rows, error } = await db.supabase
+      .from('doctor_articles')
+      .select('*, doctors(name, specialty, hospital_name, image_url)')
+      .order('published_at', { ascending: false });
+    if (error) throw error;
+
+    const articles = (rows || []).map(a => {
+      const { doctors: doc, ...rest } = a;
+      return {
+        ...rest,
+        doctor_name: doc?.name || null,
+        specialty: doc?.specialty || null,
+        hospital_name: doc?.hospital_name || null,
+        doctor_image: doc?.image_url || null
+      };
+    });
 
     res.json({ success: true, articles });
   } catch (error) {
@@ -55,15 +65,27 @@ router.get('/articles', (req, res) => {
 });
 
 // Get User Appointments
-router.get('/appointments', authenticateToken, (req, res) => {
+router.get('/appointments', authenticateToken, async (req, res) => {
   try {
-    const appointments = db.prepare(`
-      SELECT a.*, d.name as doctor_name, d.specialty, d.hospital_name, d.location, d.image_url as doctor_image, d.consultation_fee
-      FROM appointments a
-      JOIN doctors d ON a.doctor_id = d.id
-      WHERE a.user_id = ?
-      ORDER BY a.appointment_date ASC
-    `).all(req.user.id);
+    const { data: rows, error } = await db.supabase
+      .from('appointments')
+      .select('*, doctors(name, specialty, hospital_name, location, image_url, consultation_fee)')
+      .eq('user_id', req.user.id)
+      .order('appointment_date', { ascending: true });
+    if (error) throw error;
+
+    const appointments = (rows || []).map(a => {
+      const { doctors: doc, ...rest } = a;
+      return {
+        ...rest,
+        doctor_name: doc?.name || null,
+        specialty: doc?.specialty || null,
+        hospital_name: doc?.hospital_name || null,
+        location: doc?.location || null,
+        doctor_image: doc?.image_url || null,
+        consultation_fee: doc?.consultation_fee ?? null
+      };
+    });
 
     res.json({ success: true, appointments });
   } catch (error) {
@@ -73,7 +95,7 @@ router.get('/appointments', authenticateToken, (req, res) => {
 });
 
 // Book an appointment
-router.post('/appointments', authenticateToken, (req, res) => {
+router.post('/appointments', authenticateToken, async (req, res) => {
   try {
     const { doctor_id, appointment_date, time_slot, type = 'video', symptoms_reason, family_member_id } = req.body;
 
@@ -83,37 +105,60 @@ router.post('/appointments', authenticateToken, (req, res) => {
 
     const meetingLink = type === 'video' ? `https://wellora.ai/telehealth/room-${Math.floor(100000 + Math.random() * 900000)}` : '';
 
-    const result = db.prepare(`
-      INSERT INTO appointments (
-        user_id, family_member_id, doctor_id, appointment_date, time_slot,
-        type, status, symptoms_reason, meeting_link, prescription_notes
-      ) VALUES (?, ?, ?, ?, ?, ?, 'upcoming', ?, ?, '')
-    `).run(
-      req.user.id,
-      family_member_id || null,
-      doctor_id,
-      appointment_date,
-      time_slot,
-      type,
-      symptoms_reason || 'General wellness consultation',
-      meetingLink
-    );
+    const { data: inserted, error: insertErr } = await db.supabase
+      .from('appointments')
+      .insert({
+        user_id: req.user.id,
+        family_member_id: family_member_id || null,
+        doctor_id,
+        appointment_date,
+        time_slot,
+        type,
+        status: 'upcoming',
+        symptoms_reason: symptoms_reason || 'General wellness consultation',
+        meeting_link: meetingLink,
+        prescription_notes: ''
+      })
+      .select('id')
+      .single();
+    if (insertErr) throw insertErr;
 
-    const doc = db.prepare('SELECT name, specialty FROM doctors WHERE id = ?').get(doctor_id);
+    const { data: doc } = await db.supabase
+      .from('doctors')
+      .select('name, specialty')
+      .eq('id', doctor_id)
+      .maybeSingle();
 
     // Create confirmation notification
-    db.prepare(`
-      INSERT INTO notifications (user_id, title, message, type, link_url)
-      VALUES (?, 'Appointment Confirmed', ?, 'appointment', '/app/appointments')
-    `).run(req.user.id, `Your ${type} appointment with ${doc.name} (${doc.specialty}) is scheduled for ${appointment_date} at ${time_slot}.`);
+    const { error: notifErr } = await db.supabase
+      .from('notifications')
+      .insert({
+        user_id: req.user.id,
+        title: 'Appointment Confirmed',
+        message: `Your ${type} appointment with ${doc?.name || 'Doctor'} (${doc?.specialty || 'Specialist'}) is scheduled for ${appointment_date} at ${time_slot}.`,
+        type: 'appointment',
+        link_url: '/app/appointments'
+      });
+    if (notifErr) console.warn('Appointment notification warning:', notifErr.message);
 
     // Reward points
-    db.prepare('UPDATE users SET points = points + 25 WHERE id = ?').run(req.user.id);
+    const { data: userRow, error: userErr } = await db.supabase
+      .from('users')
+      .select('points')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (userErr) throw userErr;
+
+    const { error: ptsErr } = await db.supabase
+      .from('users')
+      .update({ points: (userRow?.points || 0) + 25 })
+      .eq('id', req.user.id);
+    if (ptsErr) throw ptsErr;
 
     res.status(201).json({
       success: true,
       message: 'Appointment booked successfully! +25 points earned.',
-      appointmentId: result.lastInsertRowid,
+      appointmentId: inserted.id,
       meetingLink
     });
   } catch (error) {
@@ -123,9 +168,14 @@ router.post('/appointments', authenticateToken, (req, res) => {
 });
 
 // Cancel Appointment
-router.patch('/appointments/:id/cancel', authenticateToken, (req, res) => {
+router.patch('/appointments/:id/cancel', authenticateToken, async (req, res) => {
   try {
-    db.prepare("UPDATE appointments SET status = 'cancelled' WHERE id = ? AND user_id = ?").run(req.params.id, req.user.id);
+    const { error } = await db.supabase
+      .from('appointments')
+      .update({ status: 'cancelled' })
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id);
+    if (error) throw error;
     res.json({ success: true, message: 'Appointment cancelled.' });
   } catch (error) {
     console.error('Cancel appointment error:', error);

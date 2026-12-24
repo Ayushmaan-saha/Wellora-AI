@@ -1,5 +1,6 @@
 import React from 'react';
 import { Routes, Route, Navigate } from 'react-router-dom';
+import { MotionConfig } from 'framer-motion';
 import { useAuth } from './context/AuthContext';
 
 // Public Pages
@@ -58,6 +59,7 @@ function ProtectedRoute({ children }) {
 
 export default function App() {
   return (
+    <MotionConfig reducedMotion="user">
     <Routes>
       {/* Public Pages */}
       <Route path="/" element={<LandingPage />} />
@@ -113,5 +115,6 @@ export default function App() {
       {/* Fallback */}
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
+    </MotionConfig>
   );
 }

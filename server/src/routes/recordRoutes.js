@@ -4,34 +4,36 @@ const db = require('../config/db');
 const { authenticateToken } = require('../middleware/auth');
 
 // Get all records for user (with filters)
-router.get('/', authenticateToken, (req, res) => {
+router.get('/', authenticateToken, async (req, res) => {
   try {
     const { category, search, family_member_id } = req.query;
-    let query = 'SELECT * FROM records WHERE user_id = ?';
-    const params = [req.user.id];
 
-    if (family_member_id) {
-      query += ' AND family_member_id = ?';
-      params.push(family_member_id);
-    } else {
-      query += ' AND family_member_id IS NULL';
-    }
+    let query = db.supabase
+      .from('records')
+      .select('*')
+      .eq('user_id', req.user.id);
+
+    query = family_member_id
+      ? query.eq('family_member_id', family_member_id)
+      : query.is('family_member_id', null);
 
     if (category && category !== 'all') {
-      query += ' AND category = ?';
-      params.push(category);
+      query = query.eq('category', category);
     }
 
     if (search) {
-      query += ' AND (title LIKE ? OR doctor_name LIKE ? OR hospital_name LIKE ?)';
-      params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+      const safe = String(search).replace(/[%_,]/g, '');
+      if (safe) {
+        query = query.or(`title.ilike.%${safe}%,doctor_name.ilike.%${safe}%,hospital_name.ilike.%${safe}%`);
+      }
     }
 
-    query += ' ORDER BY date DESC';
+    query = query.order('date', { ascending: false });
 
-    const records = db.prepare(query).all(...params);
+    const { data: records, error } = await query;
+    if (error) throw error;
 
-    const parsedRecords = records.map(r => ({
+    const parsedRecords = (records || []).map(r => ({
       ...r,
       tags: JSON.parse(r.tags || '[]')
     }));
@@ -44,7 +46,7 @@ router.get('/', authenticateToken, (req, res) => {
 });
 
 // Upload / Add new record
-router.post('/', authenticateToken, (req, res) => {
+router.post('/', authenticateToken, async (req, res) => {
   try {
     const { title, category, file_url, doctor_name, hospital_name, date, tags = [], notes, family_member_id } = req.body;
 
@@ -54,32 +56,44 @@ router.post('/', authenticateToken, (req, res) => {
 
     const defaultPdfUrl = file_url || 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf';
 
-    const result = db.prepare(`
-      INSERT INTO records (
-        user_id, family_member_id, title, category, file_url, doctor_name,
-        hospital_name, date, tags, notes, is_lab_synced
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-    `).run(
-      req.user.id,
-      family_member_id || null,
-      title,
-      category,
-      defaultPdfUrl,
-      doctor_name || '',
-      hospital_name || '',
-      date,
-      JSON.stringify(tags),
-      notes || ''
-    );
+    const { data: inserted, error: insertErr } = await db.supabase
+      .from('records')
+      .insert({
+        user_id: req.user.id,
+        family_member_id: family_member_id || null,
+        title,
+        category,
+        file_url: defaultPdfUrl,
+        doctor_name: doctor_name || '',
+        hospital_name: hospital_name || '',
+        date,
+        tags: JSON.stringify(tags),
+        notes: notes || '',
+        is_lab_synced: 0
+      })
+      .select('id')
+      .single();
+    if (insertErr) throw insertErr;
 
     // Reward gamification points
-    db.prepare('UPDATE users SET points = points + 20 WHERE id = ?').run(req.user.id);
+    const { data: userRow, error: userErr } = await db.supabase
+      .from('users')
+      .select('points')
+      .eq('id', req.user.id)
+      .maybeSingle();
+    if (userErr) throw userErr;
+
+    const { error: ptsErr } = await db.supabase
+      .from('users')
+      .update({ points: (userRow?.points || 0) + 20 })
+      .eq('id', req.user.id);
+    if (ptsErr) throw ptsErr;
 
     res.status(201).json({
       success: true,
       message: 'Health record saved to Vault! +20 points earned.',
       record: {
-        id: result.lastInsertRowid,
+        id: inserted.id,
         title,
         category,
         file_url: defaultPdfUrl,
@@ -96,9 +110,14 @@ router.post('/', authenticateToken, (req, res) => {
 });
 
 // Delete record
-router.delete('/:id', authenticateToken, (req, res) => {
+router.delete('/:id', authenticateToken, async (req, res) => {
   try {
-    db.prepare('DELETE FROM records WHERE id = ? AND user_id = ?').run(req.params.id, req.user.id);
+    const { error } = await db.supabase
+      .from('records')
+      .delete()
+      .eq('id', req.params.id)
+      .eq('user_id', req.user.id);
+    if (error) throw error;
     res.json({ success: true, message: 'Record deleted from Vault.' });
   } catch (error) {
     console.error('Delete record error:', error);

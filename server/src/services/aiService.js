@@ -85,20 +85,25 @@ Your core guidelines:
 // ─────────────────────────────────────────────
 //  Build user profile context
 // ─────────────────────────────────────────────
-function buildUserContext(userId, memberId) {
+async function buildUserContext(userId, memberId) {
   try {
     let profileSource = null;
     if (memberId) {
-      profileSource = db.prepare(`
-        SELECT age, gender, blood_group, conditions, allergies FROM family_members WHERE id = ? AND user_id = ?
-      `).get(memberId, userId);
+      const { data } = await db.supabase
+        .from('family_members')
+        .select('age, gender, blood_group, conditions, allergies')
+        .eq('id', memberId)
+        .eq('user_id', userId)
+        .maybeSingle();
+      profileSource = data;
     }
     if (!profileSource) {
-      profileSource = db.prepare(`
-        SELECT age, gender, blood_group, conditions, health_goals, allergies, height_cm, weight_kg,
-               consent_settings
-        FROM users WHERE id = ?
-      `).get(userId);
+      const { data } = await db.supabase
+        .from('users')
+        .select('age, gender, blood_group, conditions, health_goals, allergies, height_cm, weight_kg, consent_settings')
+        .eq('id', userId)
+        .maybeSingle();
+      profileSource = data;
     }
 
     if (!profileSource) return '';
@@ -111,25 +116,43 @@ function buildUserContext(userId, memberId) {
       bmiLine = `BMI: ${bmi}`;
     }
 
-    // Latest vitals
-    const vitals = db.prepare(`
-      SELECT type, value, value_secondary, unit
-      FROM vitals
-      WHERE user_id = ? AND (family_member_id ${memberId ? '= ?' : 'IS NULL'})
-        AND logged_at >= datetime('now', '-7 days')
-      GROUP BY type HAVING MAX(logged_at)
-      LIMIT 6
-    `).all(...(memberId ? [userId, memberId] : [userId]));
+    // Latest vitals (last 7 days, deduplicated by type)
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+    let vitalsQuery = db.supabase
+      .from('vitals')
+      .select('type, value, value_secondary, unit, logged_at')
+      .eq('user_id', userId)
+      .gte('logged_at', sevenDaysAgo)
+      .order('logged_at', { ascending: false });
+    vitalsQuery = memberId
+      ? vitalsQuery.eq('family_member_id', memberId)
+      : vitalsQuery.is('family_member_id', null);
+    const { data: rawVitals } = await vitalsQuery;
+    const seenTypes = new Set();
+    const vitals = [];
+    for (const v of rawVitals || []) {
+      if (!seenTypes.has(v.type)) {
+        seenTypes.add(v.type);
+        vitals.push(v);
+        if (vitals.length >= 6) break;
+      }
+    }
 
     // Active medicines
-    const meds = db.prepare(`
-      SELECT name, dosage, frequency FROM medicines WHERE user_id = ? AND is_active = 1 LIMIT 5
-    `).all(userId);
+    const { data: meds } = await db.supabase
+      .from('medicines')
+      .select('name, dosage, frequency')
+      .eq('user_id', userId)
+      .eq('is_active', 1)
+      .limit(5);
 
     // Recent risks
-    const risks = db.prepare(`
-      SELECT title, risk_level FROM risks WHERE user_id = ? ORDER BY detected_at DESC LIMIT 3
-    `).all(userId);
+    const { data: risks } = await db.supabase
+      .from('risks')
+      .select('title, risk_level')
+      .eq('user_id', userId)
+      .order('detected_at', { ascending: false })
+      .limit(3);
 
     const parts = [
       `[PROFILE]`,
@@ -143,10 +166,10 @@ function buildUserContext(userId, memberId) {
     if (vitals.length) {
       parts.push(`Recent vitals: ` + vitals.map(v => `${v.type}: ${v.value}${v.value_secondary ? '/' + v.value_secondary : ''} ${v.unit}`).join(', '));
     }
-    if (meds.length) {
+    if (meds?.length) {
       parts.push(`Active medicines: ` + meds.map(m => `${m.name} (${m.dosage})`).join(', '));
     }
-    if (risks.length) {
+    if (risks?.length) {
       parts.push(`Detected risks: ` + risks.map(r => `${r.title} [${r.risk_level}]`).join(', '));
     }
 
@@ -159,13 +182,15 @@ function buildUserContext(userId, memberId) {
 // ─────────────────────────────────────────────
 //  Convert last N messages to history
 // ─────────────────────────────────────────────
-function buildGeminiHistory(conversationId, limit = 8) {
+async function buildGeminiHistory(conversationId, limit = 8) {
   try {
-    const msgs = db.prepare(`
-      SELECT role, content FROM assistant_messages
-      WHERE conversation_id = ?
-      ORDER BY created_at DESC LIMIT ?
-    `).all(conversationId, limit).reverse();
+    const { data: rows } = await db.supabase
+      .from('assistant_messages')
+      .select('role, content')
+      .eq('conversation_id', conversationId)
+      .order('created_at', { ascending: false })
+      .limit(limit);
+    const msgs = (rows || []).reverse();
 
     return msgs.map(m => ({
       role: m.role === 'assistant' ? 'model' : 'user',
@@ -185,9 +210,9 @@ async function callGeminiDirect({ message, conversationId, userId, memberId, api
     return null;
   }
 
-  const userContext = buildUserContext(userId, memberId);
+  const userContext = await buildUserContext(userId, memberId);
   const systemText = `${SYSTEM_INSTRUCTION}\n\n${userContext}`;
-  const history = conversationId ? buildGeminiHistory(conversationId, 8) : [];
+  const history = conversationId ? await buildGeminiHistory(conversationId, 8) : [];
 
   const candidateModels = [
     GEMINI_MODEL,
@@ -320,18 +345,27 @@ async function testGeminiKey(key, preferredModel = 'gemini-3.5-flash') {
 // ─────────────────────────────────────────────
 //  Rate limiting (Free plan: 50 msg/day)
 // ─────────────────────────────────────────────
-function checkAndIncrementLimit(userId, plan) {
+async function checkAndIncrementLimit(userId, plan) {
   const FREE_LIMIT = 50;
   const today = new Date().toISOString().slice(0, 10);
-  let row = db.prepare('SELECT * FROM ai_rate_limits WHERE user_id = ?').get(userId);
+  const { data: row } = await db.supabase
+    .from('ai_rate_limits')
+    .select('*')
+    .eq('user_id', userId)
+    .maybeSingle();
 
   if (!row) {
-    db.prepare('INSERT INTO ai_rate_limits (user_id, daily_count, reset_date) VALUES (?, 1, ?)').run(userId, today);
+    await db.supabase
+      .from('ai_rate_limits')
+      .insert({ user_id: userId, daily_count: 1, reset_date: today });
     return { allowed: true, count: 1, limit: plan === 'free' ? FREE_LIMIT : null };
   }
 
   if (row.reset_date !== today) {
-    db.prepare('UPDATE ai_rate_limits SET daily_count = 1, reset_date = ? WHERE user_id = ?').run(today, userId);
+    await db.supabase
+      .from('ai_rate_limits')
+      .update({ daily_count: 1, reset_date: today })
+      .eq('user_id', userId);
     return { allowed: true, count: 1, limit: plan === 'free' ? FREE_LIMIT : null };
   }
 
@@ -339,7 +373,10 @@ function checkAndIncrementLimit(userId, plan) {
     return { allowed: false, count: row.daily_count, limit: FREE_LIMIT };
   }
 
-  db.prepare('UPDATE ai_rate_limits SET daily_count = daily_count + 1 WHERE user_id = ?').run(userId);
+  await db.supabase
+    .from('ai_rate_limits')
+    .update({ daily_count: row.daily_count + 1 })
+    .eq('user_id', userId);
   return { allowed: true, count: row.daily_count + 1, limit: plan === 'free' ? FREE_LIMIT : null };
 }
 
@@ -350,19 +387,27 @@ async function handleChat({ message, conversationId, userId, memberId, language 
   // Ensure a valid conversation exists for this user
   if (!conversationId && userId) {
     try {
-      const newConv = db.prepare(
-        'INSERT INTO assistant_conversations (user_id, member_id, title) VALUES (?, ?, ?)'
-      ).run(userId, memberId || null, message.slice(0, 40) || 'Health Chat');
-      conversationId = newConv.lastInsertRowid;
+      const { data: newConv } = await db.supabase
+        .from('assistant_conversations')
+        .insert({ user_id: userId, member_id: memberId || null, title: message.slice(0, 40) || 'Health Chat' })
+        .select('id')
+        .single();
+      if (newConv) conversationId = newConv.id;
     } catch (_) {}
   } else if (conversationId && userId) {
     try {
-      const exists = db.prepare('SELECT id FROM assistant_conversations WHERE id = ?').get(conversationId);
+      const { data: exists } = await db.supabase
+        .from('assistant_conversations')
+        .select('id')
+        .eq('id', conversationId)
+        .maybeSingle();
       if (!exists) {
-        const newConv = db.prepare(
-          'INSERT INTO assistant_conversations (user_id, member_id, title) VALUES (?, ?, ?)'
-        ).run(userId, memberId || null, message.slice(0, 40) || 'Health Chat');
-        conversationId = newConv.lastInsertRowid;
+        const { data: newConv } = await db.supabase
+          .from('assistant_conversations')
+          .insert({ user_id: userId, member_id: memberId || null, title: message.slice(0, 40) || 'Health Chat' })
+          .select('id')
+          .single();
+        if (newConv) conversationId = newConv.id;
       }
     } catch (_) {}
   }
@@ -376,11 +421,11 @@ async function handleChat({ message, conversationId, userId, memberId, language 
   if (isEmergency) {
     if (conversationId && userId) {
       try {
-        db.prepare(`INSERT INTO assistant_messages (conversation_id, user_id, role, content, is_emergency) VALUES (?, ?, 'user', ?, 0)`)
-          .run(conversationId, userId, message);
-        db.prepare(`INSERT INTO assistant_messages (conversation_id, user_id, role, content, is_emergency, is_fallback) VALUES (?, ?, 'assistant', ?, 1, 0)`)
-          .run(conversationId, userId, emergencyMsg);
-        updateConversationTitle(conversationId, message);
+        await db.supabase.from('assistant_messages').insert([
+          { conversation_id: conversationId, user_id: userId, role: 'user', content: message, is_emergency: 0, is_fallback: 0 },
+          { conversation_id: conversationId, user_id: userId, role: 'assistant', content: emergencyMsg, is_emergency: 1, is_fallback: 0 }
+        ]);
+        await updateConversationTitle(conversationId, message);
       } catch (e) {
         console.warn('Failed to insert emergency messages:', e.message);
       }
@@ -391,9 +436,13 @@ async function handleChat({ message, conversationId, userId, memberId, language 
   // 2. Rate limit
   if (userId) {
     try {
-      const user = db.prepare('SELECT plan FROM users WHERE id = ?').get(userId);
+      const { data: user } = await db.supabase
+        .from('users')
+        .select('plan')
+        .eq('id', userId)
+        .maybeSingle();
       const userPlan = user?.plan || 'free';
-      const rateCheck = checkAndIncrementLimit(userId, plan || userPlan);
+      const rateCheck = await checkAndIncrementLimit(userId, plan || userPlan);
       if (!rateCheck.allowed) {
         return {
           reply: `You've reached your daily limit of **${rateCheck.limit} AI messages** for today on the Free plan. Upgrade anytime for unlimited 24/7 personalized health guidance! 🌟`,
@@ -409,9 +458,13 @@ async function handleChat({ message, conversationId, userId, memberId, language 
   // 3. Save user message
   if (conversationId && userId) {
     try {
-      db.prepare(`INSERT INTO assistant_messages (conversation_id, user_id, role, content) VALUES (?, ?, 'user', ?)`)
-        .run(conversationId, userId, message);
-      updateConversationTitle(conversationId, message);
+      await db.supabase.from('assistant_messages').insert({
+        conversation_id: conversationId,
+        user_id: userId,
+        role: 'user',
+        content: message
+      });
+      await updateConversationTitle(conversationId, message);
     } catch (e) {
       console.warn('Failed to insert user message:', e.message);
     }
@@ -424,7 +477,7 @@ async function handleChat({ message, conversationId, userId, memberId, language 
 
   // 5. If Gemini is unavailable or failed, use the rich clinical health rule engine
   if (!reply) {
-    reply = generateRuleBasedResponse(message, buildUserContext(userId, memberId), language);
+    reply = generateRuleBasedResponse(message, await buildUserContext(userId, memberId), language);
     isFallback = true;
     source = 'clinical_engine';
   }
@@ -432,8 +485,13 @@ async function handleChat({ message, conversationId, userId, memberId, language 
   // 6. Save assistant message
   if (conversationId && userId) {
     try {
-      db.prepare(`INSERT INTO assistant_messages (conversation_id, user_id, role, content, is_fallback) VALUES (?, ?, 'assistant', ?, ?)`)
-        .run(conversationId, userId, reply, isFallback ? 1 : 0);
+      await db.supabase.from('assistant_messages').insert({
+        conversation_id: conversationId,
+        user_id: userId,
+        role: 'assistant',
+        content: reply,
+        is_fallback: isFallback ? 1 : 0
+      });
     } catch (e) {
       console.warn('Failed to insert assistant message:', e.message);
     }
@@ -451,15 +509,25 @@ async function handleChat({ message, conversationId, userId, memberId, language 
 // ─────────────────────────────────────────────
 //  Helpers
 // ─────────────────────────────────────────────
-function updateConversationTitle(convId, message) {
+async function updateConversationTitle(convId, message) {
   try {
-    const existing = db.prepare('SELECT title FROM assistant_conversations WHERE id = ?').get(convId);
+    const { data: existing } = await db.supabase
+      .from('assistant_conversations')
+      .select('title')
+      .eq('id', convId)
+      .maybeSingle();
+    const now = new Date().toISOString();
     if (existing && (existing.title === 'New Chat' || !existing.title) && message) {
       const title = message.slice(0, 50) + (message.length > 50 ? '…' : '');
-      db.prepare('UPDATE assistant_conversations SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
-        .run(title, convId);
+      await db.supabase
+        .from('assistant_conversations')
+        .update({ title, updated_at: now })
+        .eq('id', convId);
     } else {
-      db.prepare('UPDATE assistant_conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(convId);
+      await db.supabase
+        .from('assistant_conversations')
+        .update({ updated_at: now })
+        .eq('id', convId);
     }
   } catch (_) {}
 }
@@ -610,7 +678,13 @@ Return ONLY valid JSON matching:
 async function getDailyTip(userId) {
   const today = new Date().toISOString().slice(0, 10);
   try {
-    const cached = db.prepare('SELECT content FROM ai_daily_tips WHERE user_id = ? AND tip_date = ?').get(userId, today);
+    const { data: cached } = await db.supabase
+      .from('ai_daily_tips')
+      .select('content')
+      .eq('user_id', userId)
+      .eq('tip_date', today)
+      .limit(1)
+      .maybeSingle();
     if (cached) return cached.content;
   } catch (_) {}
 
@@ -624,8 +698,9 @@ async function getDailyTip(userId) {
   const tip = tips[Math.floor(Math.random() * tips.length)];
 
   try {
-    db.prepare('INSERT OR REPLACE INTO ai_daily_tips (user_id, tip_date, content) VALUES (?, ?, ?)')
-      .run(userId, today, tip);
+    await db.supabase
+      .from('ai_daily_tips')
+      .insert({ user_id: userId, tip_date: today, content: tip });
   } catch (_) {}
 
   return tip;

@@ -4,10 +4,14 @@ const db = require('../config/db');
 const { authenticateToken } = require('../middleware/auth');
 
 // Get all rewards catalog
-router.get('/', (req, res) => {
+router.get('/', async (req, res) => {
   try {
-    const rewards = db.prepare('SELECT * FROM rewards ORDER BY points_cost ASC').all();
-    res.json({ success: true, rewards });
+    const { data: rewards, error } = await db.supabase
+      .from('rewards')
+      .select('*')
+      .order('points_cost', { ascending: true });
+    if (error) throw error;
+    res.json({ success: true, rewards: rewards || [] });
   } catch (error) {
     console.error('Get rewards error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -15,43 +19,55 @@ router.get('/', (req, res) => {
 });
 
 // Redeem reward with user points
-router.post('/:id/redeem', authenticateToken, (req, res) => {
+router.post('/:id/redeem', authenticateToken, async (req, res) => {
   try {
     const rewardId = req.params.id;
-    const user = db.prepare('SELECT points FROM users WHERE id = ?').get(req.user.id);
-    const reward = db.prepare('SELECT * FROM rewards WHERE id = ?').get(rewardId);
+    const [{ data: user, error: uErr }, { data: reward, error: rErr }] = await Promise.all([
+      db.supabase.from('users').select('points').eq('id', req.user.id).maybeSingle(),
+      db.supabase.from('rewards').select('*').eq('id', rewardId).maybeSingle()
+    ]);
+    if (uErr) throw uErr;
+    if (rErr) throw rErr;
 
     if (!reward) {
       return res.status(404).json({ success: false, message: 'Reward not found.' });
     }
 
-    if (user.points < reward.points_cost) {
-      return res.status(400).json({ success: false, message: `Insufficient points. You need ${reward.points_cost} points, but have ${user.points}.` });
+    if ((user?.points || 0) < reward.points_cost) {
+      return res.status(400).json({ success: false, message: `Insufficient points. You need ${reward.points_cost} points, but have ${user?.points || 0}.` });
     }
 
     const uniqueCoupon = `${reward.coupon_code}-${Math.floor(1000 + Math.random() * 9000)}`;
 
-    db.prepare(`
-      INSERT INTO user_rewards (user_id, reward_id, coupon_code)
-      VALUES (?, ?, ?)
-    `).run(req.user.id, rewardId, uniqueCoupon);
+    const { error: insertErr } = await db.supabase
+      .from('user_rewards')
+      .insert({ user_id: req.user.id, reward_id: rewardId, coupon_code: uniqueCoupon });
+    if (insertErr) throw insertErr;
 
-    // Deduct points
-    db.prepare('UPDATE users SET points = points - ? WHERE id = ?').run(reward.points_cost, req.user.id);
+    const remainingPoints = user.points - reward.points_cost;
+    const { error: ptsErr } = await db.supabase
+      .from('users')
+      .update({ points: remainingPoints })
+      .eq('id', req.user.id);
+    if (ptsErr) throw ptsErr;
 
     // Notification
-    db.prepare(`
-      INSERT INTO notifications (user_id, title, message, type, link_url)
-      VALUES (?, 'Reward Coupon Unlocked! 🎉', ?, 'reward', '/app/rewards')
-    `).run(req.user.id, `You redeemed ${reward.title}. Use coupon code: ${uniqueCoupon} at checkout.`);
-
-    const updatedUser = db.prepare('SELECT points FROM users WHERE id = ?').get(req.user.id);
+    const { error: notifErr } = await db.supabase
+      .from('notifications')
+      .insert({
+        user_id: req.user.id,
+        title: 'Reward Coupon Unlocked! 🎉',
+        message: `You redeemed ${reward.title}. Use coupon code: ${uniqueCoupon} at checkout.`,
+        type: 'reward',
+        link_url: '/app/rewards'
+      });
+    if (notifErr) console.warn('Reward notification warning:', notifErr.message);
 
     res.json({
       success: true,
       message: 'Reward redeemed successfully! 🎉',
       couponCode: uniqueCoupon,
-      remainingPoints: updatedUser.points
+      remainingPoints
     });
   } catch (error) {
     console.error('Redeem reward error:', error);
@@ -60,15 +76,28 @@ router.post('/:id/redeem', authenticateToken, (req, res) => {
 });
 
 // Get user's redeemed rewards
-router.get('/my-rewards', authenticateToken, (req, res) => {
+router.get('/my-rewards', authenticateToken, async (req, res) => {
   try {
-    const userRewards = db.prepare(`
-      SELECT ur.*, r.title, r.partner_name, r.partner_category, r.discount_text, r.description, r.image_url, r.expiry_date
-      FROM user_rewards ur
-      JOIN rewards r ON ur.reward_id = r.id
-      WHERE ur.user_id = ?
-      ORDER BY ur.redeemed_at DESC
-    `).all(req.user.id);
+    const { data: rows, error } = await db.supabase
+      .from('user_rewards')
+      .select('*, rewards(title, partner_name, partner_category, discount_text, description, image_url, expiry_date)')
+      .eq('user_id', req.user.id)
+      .order('redeemed_at', { ascending: false });
+    if (error) throw error;
+
+    const userRewards = (rows || []).map(ur => {
+      const { rewards: r, ...rest } = ur;
+      return {
+        ...rest,
+        title: r?.title || null,
+        partner_name: r?.partner_name || null,
+        partner_category: r?.partner_category || null,
+        discount_text: r?.discount_text || null,
+        description: r?.description || null,
+        image_url: r?.image_url || null,
+        expiry_date: r?.expiry_date || null
+      };
+    });
 
     res.json({ success: true, userRewards });
   } catch (error) {
@@ -78,15 +107,19 @@ router.get('/my-rewards', authenticateToken, (req, res) => {
 });
 
 // Get Gamification Leaderboard
-router.get('/leaderboard', (req, res) => {
+router.get('/leaderboard', async (req, res) => {
   try {
-    const leaders = db.prepare(`
-      SELECT id, name, points, streak_days, health_score,
-             (CASE WHEN id = 1 THEN 'Rahul Sharma' WHEN id = 2 THEN 'Priya Nair' WHEN id = 3 THEN 'Amitav Sengupta' ELSE name END) as display_name
-      FROM users
-      ORDER BY points DESC
-      LIMIT 10
-    `).all();
+    const { data: rows, error } = await db.supabase
+      .from('users')
+      .select('id, name, points, streak_days, health_score')
+      .order('points', { ascending: false })
+      .limit(10);
+    if (error) throw error;
+
+    const leaders = (rows || []).map(u => ({
+      ...u,
+      display_name: u.id === 1 ? 'Rahul Sharma' : u.id === 2 ? 'Priya Nair' : u.id === 3 ? 'Amitav Sengupta' : u.name
+    }));
 
     res.json({ success: true, leaderboard: leaders });
   } catch (error) {

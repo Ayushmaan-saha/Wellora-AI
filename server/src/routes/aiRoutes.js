@@ -5,10 +5,16 @@ const { authenticateToken } = require('../middleware/auth');
 const { generateAIResponse } = require('../services/aiService');
 
 // Get Chat Message History
-router.get('/history', authenticateToken, (req, res) => {
+router.get('/history', authenticateToken, async (req, res) => {
   try {
-    const messages = db.prepare('SELECT * FROM chat_messages WHERE user_id = ? ORDER BY created_at ASC LIMIT 40').all(req.user.id);
-    res.json({ success: true, messages });
+    const { data: messages, error } = await db.supabase
+      .from('chat_messages')
+      .select('*')
+      .eq('user_id', req.user.id)
+      .order('created_at', { ascending: true })
+      .limit(40);
+    if (error) throw error;
+    res.json({ success: true, messages: messages || [] });
   } catch (error) {
     console.error('Get chat history error:', error);
     res.status(500).json({ success: false, message: 'Server error.' });
@@ -25,9 +31,10 @@ router.post('/chat', authenticateToken, async (req, res) => {
     }
 
     // Save user message to database
-    db.prepare('INSERT INTO chat_messages (user_id, role, message) VALUES (?, ?, ?)').run(
-      req.user.id, 'user', message
-    );
+    const { error: userMsgErr } = await db.supabase
+      .from('chat_messages')
+      .insert({ user_id: req.user.id, role: 'user', message });
+    if (userMsgErr) throw userMsgErr;
 
     // Call AI Service
     const aiResult = await generateAIResponse({
@@ -37,9 +44,10 @@ router.post('/chat', authenticateToken, async (req, res) => {
     });
 
     // Save assistant response to database
-    db.prepare('INSERT INTO chat_messages (user_id, role, message) VALUES (?, ?, ?)').run(
-      req.user.id, 'assistant', aiResult.reply
-    );
+    const { error: assistantMsgErr } = await db.supabase
+      .from('chat_messages')
+      .insert({ user_id: req.user.id, role: 'assistant', message: aiResult.reply });
+    if (assistantMsgErr) throw assistantMsgErr;
 
     res.json({
       success: true,
@@ -55,9 +63,13 @@ router.post('/chat', authenticateToken, async (req, res) => {
 });
 
 // Clear Chat History
-router.delete('/history', authenticateToken, (req, res) => {
+router.delete('/history', authenticateToken, async (req, res) => {
   try {
-    db.prepare('DELETE FROM chat_messages WHERE user_id = ?').run(req.user.id);
+    const { error } = await db.supabase
+      .from('chat_messages')
+      .delete()
+      .eq('user_id', req.user.id);
+    if (error) throw error;
     res.json({ success: true, message: 'Chat history cleared.' });
   } catch (error) {
     console.error('Clear chat history error:', error);
